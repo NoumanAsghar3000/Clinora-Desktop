@@ -287,7 +287,7 @@ jobs:
       # The installers are delivered first: a failing test below turns the job red but never hides the artifact.
       - uses: actions/upload-artifact@v6
         with:
-          name: MedGemmaOffline-installer-${{ matrix.bundle_webview2 && 'with-webview2' || 'slim' }}
+          name: Clinora-installer-${{ matrix.bundle_webview2 && 'with-webview2' || 'slim' }}
           path: |
             out/*.exe
             out/SHA256SUMS.txt
@@ -297,7 +297,7 @@ jobs:
         if: '!matrix.bundle_webview2'
         shell: pwsh
         run: |
-          $setup = (Get-ChildItem out\MedGemmaOffline-Setup-*.exe | Where-Object { $_.Name -notlike '*with-WebView2*' } | Select-Object -First 1).FullName
+          $setup = (Get-ChildItem out\Clinora-Setup-*.exe | Where-Object { $_.Name -notlike '*with-WebView2*' } | Select-Object -First 1).FullName
           $app = "$env:RUNNER_TEMP\SlimInstalled"
           $hasWv2 = (Test-Path 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}') -or (Test-Path 'HKCU:\Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}')
           $args = "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=`"$app`"","/COMPUTE=cpu","/MODELDIR=`"$env:RUNNER_TEMP\models`"","/LOG=`"$env:RUNNER_TEMP\slim.log`""
@@ -322,14 +322,14 @@ jobs:
           pip install gguf numpy
           $good = "$env:RUNNER_TEMP\e2e-models"; New-Item -ItemType Directory -Force "$good\4b" | Out-Null
           python tools/make_tiny_gemma3.py "$good\4b\medgemma-4b-it-F32.gguf"
-          $setup = (Get-ChildItem out\MedGemmaOffline-Setup-*-with-WebView2.exe | Select-Object -First 1).FullName
+          $setup = (Get-ChildItem out\Clinora-Setup-*-with-WebView2.exe | Select-Object -First 1).FullName
           ./tools/drive_wizard.ps1 -Setup $setup -ModelDir $good -OutDir "$env:RUNNER_TEMP\wizard-evidence"
 
       - name: Stop anything the wizard test left running (setup wizard, launched app, engines)
         if: always() && matrix.bundle_webview2
         shell: pwsh
         run: |
-          Get-Process | Where-Object { $_.ProcessName -like 'MedGemmaOffline-Setup*' -or $_.ProcessName -in 'medgemma-offline','llama-server','unins000' } |
+          Get-Process | Where-Object { $_.ProcessName -like 'Clinora-Setup*' -or $_.ProcessName -in 'medgemma-offline','llama-server','unins000' } |
             ForEach-Object { "stopping leftover: $($_.ProcessName) ($($_.Id))"; Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue }
           exit 0
 
@@ -338,7 +338,7 @@ jobs:
         shell: pwsh
         run: |
           $old = (Get-ChildItem "$env:RUNNER_TEMP\old\*.exe" | Select-Object -First 1).FullName
-          $new = (Get-ChildItem out\MedGemmaOffline-Setup-*-with-WebView2.exe | Select-Object -First 1).FullName
+          $new = (Get-ChildItem out\Clinora-Setup-*-with-WebView2.exe | Select-Object -First 1).FullName
           $app = "$env:RUNNER_TEMP\MedGemmaInstalled"
           $common = "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=`"$app`"","/TASKS=desktopicon","/COMPUTE=cpu","/MODELDIR=`"$env:RUNNER_TEMP\models`""
           $p = Start-Process $old -Wait -PassThru -ArgumentList ($common + "/LOG=`"$env:RUNNER_TEMP\old.log`"")
@@ -362,7 +362,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $new = (Get-ChildItem out\MedGemmaOffline-Setup-*-with-WebView2.exe | Select-Object -First 1).FullName
+          $new = (Get-ChildItem out\Clinora-Setup-*-with-WebView2.exe | Select-Object -First 1).FullName
           $app = $env:APP_DIR
           $hw = @{}
           (& "$app\tools\mg-probe.exe" hw) | ForEach-Object { if ($_ -match '^(\w+)=(.*)$') { $hw[$Matches[1]] = $Matches[2] } }
@@ -451,7 +451,7 @@ jobs:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v7
         with:
-          pattern: MedGemmaOffline-installer-*
+          pattern: Clinora-installer-*
           path: artifacts
       - uses: actions/setup-python@v6
         with: { python-version: "3.12" }
