@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// MedGemma Offline doctor. Examples (Windows):
-//   node tools\doctor.mjs --models D:\Models --probe "C:\Program Files\MedGemmaOffline\tools\mg-probe.exe"
-//   node tools\doctor.mjs --app "C:\Program Files\MedGemmaOffline\medgemma-offline.exe" --exercise-camera --models D:\Models --probe ...mg-probe.exe
+// Clinora doctor. Examples (Windows):
+//   node tools\doctor.mjs --models D:\Models --probe "C:\Program Files\Clinora\tools\mg-probe.exe"
+//   node tools\doctor.mjs --app "C:\Program Files\Clinora\medgemma-offline.exe" --exercise-camera --models D:\Models --probe ...mg-probe.exe
 //   node tools\doctor.mjs --attach-port 9333                     (an app that was started with --remote-debugging-port=9333)
 // Exit code 0 = no problem found, 1 = at least one check FAILED. --json <file> writes the full result.
 import { mkdirSync, writeFileSync } from "node:fs";

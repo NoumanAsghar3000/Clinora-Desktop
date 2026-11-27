@@ -1,5 +1,5 @@
 <#
-  Creates a SELF-SIGNED code-signing certificate for MedGemma Offline and writes the two values the build workflow expects as
+  Creates a SELF-SIGNED code-signing certificate for Clinora and writes the two values the build workflow expects as
   GitHub repository secrets:
       WINDOWS_CERTIFICATE            base64 text of the .pfx file          (-> OutDir\WINDOWS_CERTIFICATE.txt)
       WINDOWS_CERTIFICATE_PASSWORD   the password protecting the .pfx      (-> OutDir\WINDOWS_CERTIFICATE_PASSWORD.txt)
@@ -14,7 +14,7 @@
 #>
 param(
   [string]$OutDir = (Join-Path (Get-Location) 'cert'),
-  [string]$Subject = 'CN=Nouman, O=MedGemma Offline',
+  [string]$Subject = 'CN=Nouman, O=Clinora',
   [ValidateRange(1, 20)][int]$Years = 5,
   [string]$Password
 )
@@ -30,12 +30,12 @@ $secure = ConvertTo-SecureString -String $Password -AsPlainText -Force
 New-Item -ItemType Directory -Force $OutDir | Out-Null
 
 $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject $Subject -KeyAlgorithm RSA -KeyLength 3072 -HashAlgorithm SHA256 `
-  -KeyExportPolicy Exportable -KeyUsage DigitalSignature -FriendlyName 'MedGemma Offline code signing' `
+  -KeyExportPolicy Exportable -KeyUsage DigitalSignature -FriendlyName 'Clinora code signing' `
   -CertStoreLocation 'Cert:\CurrentUser\My' -NotAfter (Get-Date).AddYears($Years)
 try {
-  $pfx = Join-Path $OutDir 'medgemma-codesign.pfx'
+  $pfx = Join-Path $OutDir 'clinora-codesign.pfx'
   Export-PfxCertificate -Cert $cert -FilePath $pfx -Password $secure | Out-Null
-  Export-Certificate -Cert $cert -FilePath (Join-Path $OutDir 'medgemma-codesign.cer') | Out-Null
+  Export-Certificate -Cert $cert -FilePath (Join-Path $OutDir 'clinora-codesign.cer') | Out-Null
   Set-Content -Path (Join-Path $OutDir 'WINDOWS_CERTIFICATE.txt') -Value ([Convert]::ToBase64String([IO.File]::ReadAllBytes($pfx))) -Encoding ascii
   Set-Content -Path (Join-Path $OutDir 'WINDOWS_CERTIFICATE_PASSWORD.txt') -Value $Password -Encoding ascii
 } finally {

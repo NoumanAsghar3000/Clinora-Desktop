@@ -84,7 +84,7 @@ function dataUrlBytes(u: string): Uint8Array {
 /** Returns the PDF as base64 (what the native "Save as" command expects). */
 export async function buildReportPdf(r: ReportInput): Promise<string> {
   const doc = await PDFDocument.create();
-  doc.setTitle("Medical Analysis Report"); doc.setProducer("MedGemma Offline"); doc.setCreator("MedGemma Offline");
+  doc.setTitle("Medical Analysis Report"); doc.setProducer("Clinora"); doc.setCreator("Clinora");
   doc.setCreationDate(r.when);
   const reg = await doc.embedFont(StandardFonts.Helvetica), bold = await doc.embedFont(StandardFonts.HelveticaBold);
   const W = A4[0] - 2 * M;
@@ -175,7 +175,7 @@ export async function buildReportPdf(r: ReportInput): Promise<string> {
   const pages = doc.getPages();
   pages.forEach((p, i) => {
     p.drawLine({ start: { x: M, y: M - 6 }, end: { x: A4[0] - M, y: M - 6 }, thickness: 0.5, color: MUTED });
-    p.drawText(pdfSafe(`MedGemma Offline  |  ${r.model}  |  ${r.when.toISOString().replace("T", " ").slice(0, 16)} UTC`), { x: M, y: M - 20, size: 7.5, font: reg, color: MUTED });
+    p.drawText(pdfSafe(`Clinora  |  ${r.model}  |  ${r.when.toISOString().replace("T", " ").slice(0, 16)} UTC`), { x: M, y: M - 20, size: 7.5, font: reg, color: MUTED });
     p.drawText(`Page ${i + 1} of ${pages.length}`, { x: A4[0] - M - 50, y: M - 20, size: 7.5, font: reg, color: MUTED });
   });
   return doc.saveAsBase64();

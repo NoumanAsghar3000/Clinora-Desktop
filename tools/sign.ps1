@@ -39,7 +39,7 @@ if ($env:WINDOWS_CERTIFICATE_PASSWORD) { $pw = @('/p', $env:WINDOWS_CERTIFICATE_
 $servers = @('http://timestamp.digicert.com', 'http://timestamp.sectigo.com', 'http://timestamp.globalsign.com/tsa/r6advanced1')
 foreach ($round in 1..2) {
   foreach ($ts in $servers) {
-    & $env:SIGNTOOL sign /fd SHA256 /f $env:CERT_PATH @pw /tr $ts /td SHA256 /d 'MedGemma Offline' $File
+    & $env:SIGNTOOL sign /fd SHA256 /f $env:CERT_PATH @pw /tr $ts /td SHA256 /d 'Clinora' $File
     if ($LASTEXITCODE -eq 0) {
       # signtool's exit code 0 is the success criterion (it also means the timestamp was obtained). The line below is only a log aid.
       try { Write-Host ('sign.ps1: signed ' + $File + ' as ' + [System.Security.Cryptography.X509Certificates.X509Certificate]::CreateFromSignedFile($File).Subject) }

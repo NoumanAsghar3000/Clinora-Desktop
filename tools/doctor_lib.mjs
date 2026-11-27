@@ -1,4 +1,4 @@
-// MedGemma Offline DOCTOR: finds out exactly what is wrong instead of failing silently. Four checks:
+// Clinora DOCTOR: finds out exactly what is wrong instead of failing silently. Four checks:
 //   1. Model header health      - `mg-probe doctor` (HEALTH block): per-family readiness, how every file was identified, incomplete/corrupt files
 //   2. Browser args accepted    - did WebView2 receive --remote-debugging-port (and the fake-camera flags)?
 //   3. Debug port listening     - what the port answers (refused / timeout / another program / no page / ok)
@@ -192,7 +192,7 @@ export async function runDoctor(opts) {
 
 export function formatReport(r) {
   const icon = { PASS: "[PASS]", WARN: "[WARN]", FAIL: "[FAIL]", SKIP: "[skip]" };
-  const lines = ["MedGemma Offline doctor", ""];
+  const lines = ["Clinora doctor", ""];
   for (const c of r.checks) lines.push(`${icon[c.status]} ${c.name}`, `       ${c.detail}`);
   if (r.startup) { lines.push("", `Startup verdict: ${r.startup.headline}`, `  ${r.startup.explanation}`); for (const s of r.startup.nextSteps) lines.push(`  -> ${s}`); }
   lines.push("", `=== ${r.headline} ===`);

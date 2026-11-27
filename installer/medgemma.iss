@@ -1,4 +1,4 @@
-; MedGemma Offline - Inno Setup 6.3+ script. Built in CI (see .github/workflows/build.yml).
+; Clinora - Inno Setup 6.3+ script. Built in CI (see .github/workflows/build.yml).
 ; Build flags:  /DAppVersion=1.0.0   /DBundleWebView2   (ships the offline WebView2 runtime installer)
 ;               /DSign + /Smgsign=<command>   (Authenticode-signs the installer AND the uninstaller; used in CI)
 ; Silent install:  setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART [/DIR="..."] [/TASKS=desktopicon]
@@ -12,15 +12,17 @@
 
 [Setup]
 AppId={{B7C0A3E4-5D2F-4A57-9F43-6D1E2F0C9A11}
-AppName=MedGemma Offline
+AppName=Clinora
 AppVersion={#AppVersion}
 AppPublisher=Nouman
-AppVerName=MedGemma Offline {#AppVersion}
+AppVerName=Clinora {#AppVersion}
 AppCopyright=Copyright (C) Nouman
 AppComments=Fully offline medical AI assistant. No data leaves this computer.
-UninstallDisplayName=MedGemma Offline
-DefaultGroupName=MedGemma Offline
+UninstallDisplayName=Clinora
+DefaultGroupName=Clinora
 UsePreviousAppDir=yes
+; the Start Menu folder is always the current product name (an upgrade of a copy that was called "MedGemma Offline" must not keep the old folder name)
+UsePreviousGroup=no
 UsePreviousTasks=yes
 ; only one setup at a time (a second double-click must not start a parallel install)
 SetupMutex=MedGemmaOfflineSetupMutex
@@ -29,7 +31,7 @@ CloseApplications=yes
 RestartApplications=no
 ; Program Files: its default permissions already keep standard users from modifying the program files.
 ; (An existing installation keeps its folder: UsePreviousAppDir. The script also locks the folder down explicitly, see LockDownAppDir.)
-DefaultDirName={autopf}\MedGemma Offline
+DefaultDirName={autopf}\Clinora
 DisableProgramGroupPage=yes
 DisableDirPage=no
 PrivilegesRequired=admin
@@ -49,9 +51,9 @@ SetupIconFile=..\src-tauri\icons\icon.ico
 UninstallDisplayIcon={app}\medgemma-offline.exe
 OutputDir=..\out
 #ifdef BundleWebView2
-OutputBaseFilename=MedGemmaOffline-Setup-{#AppVersion}-with-WebView2
+OutputBaseFilename=Clinora-Setup-{#AppVersion}-with-WebView2
 #else
-OutputBaseFilename=MedGemmaOffline-Setup-{#AppVersion}
+OutputBaseFilename=Clinora-Setup-{#AppVersion}
 #endif
 #ifdef Sign
 ; the command behind 'mgsign' is passed on the ISCC command line (/Smgsign=...) by the CI workflow
@@ -80,22 +82,29 @@ Source: "..\staging\MicrosoftEdgeWebView2RuntimeInstallerX64.exe"; DestDir: "{tm
 ; upgrade hygiene: remove the previous version's engine/tool files first so no stale DLLs survive
 Type: filesandordirs; Name: "{app}\backend"
 Type: filesandordirs; Name: "{app}\tools"
+; the application used to be called "MedGemma Offline": an upgrade removes the Start Menu folder and the desktop shortcut of the old name
+Type: filesandordirs; Name: "{commonprograms}\MedGemma Offline"
+Type: filesandordirs; Name: "{userprograms}\MedGemma Offline"
+Type: files; Name: "{commondesktop}\MedGemma Offline.lnk"
+Type: files; Name: "{userdesktop}\MedGemma Offline.lnk"
 
 [Icons]
-Name: "{group}\MedGemma Offline"; Filename: "{app}\medgemma-offline.exe"
-Name: "{group}\Uninstall MedGemma Offline"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\MedGemma Offline"; Filename: "{app}\medgemma-offline.exe"; Tasks: desktopicon
+Name: "{group}\Clinora"; Filename: "{app}\medgemma-offline.exe"
+Name: "{group}\Uninstall Clinora"; Filename: "{uninstallexe}"
+Name: "{autodesktop}\Clinora"; Filename: "{app}\medgemma-offline.exe"; Tasks: desktopicon
 
 [Run]
 ; The engine's outbound-network firewall rule is created in [Code] (BlockEngineNetwork) so that its result is written to the setup log.
 #ifdef BundleWebView2
 Filename: "{tmp}\MicrosoftEdgeWebView2RuntimeInstallerX64.exe"; Parameters: "/silent /install"; StatusMsg: "Installing Microsoft WebView2 runtime (offline)..."; Check: NeedsWebView2; Flags: waituntilterminated
 #endif
-Filename: "{app}\medgemma-offline.exe"; Description: "Launch MedGemma Offline"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\medgemma-offline.exe"; Description: "Launch Clinora"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
 ; removes the firewall rule(s) created at install time (by name, so it is found wherever the program was installed)
-Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""MedGemma Offline engine (no network)"""; Flags: runhidden; RunOnceId: "RemoveEngineFirewallRule"
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Clinora engine (no network)"""; Flags: runhidden; RunOnceId: "RemoveEngineFirewallRule"
+; the rule created by versions that were still called "MedGemma Offline"
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""MedGemma Offline engine (no network)"""; Flags: runhidden; RunOnceId: "RemoveEngineFirewallRuleOldName"
 
 [UninstallDelete]
 ; files created AFTER installation (so Inno does not know them). Your model folder is never touched.
@@ -112,7 +121,8 @@ Type: dirifempty; Name: "{app}"
 const
   MIN_RAM_TEXT = '4 GB';
   UNINSTALL_KEY = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{B7C0A3E4-5D2F-4A57-9F43-6D1E2F0C9A11}_is1';
-  FW_RULE = 'MedGemma Offline engine (no network)';
+  FW_RULE = 'Clinora engine (no network)';
+  FW_RULE_OLD = 'MedGemma Offline engine (no network)';   // name used before the application was renamed
   APP_DATA_NAME = 'com.nouman.medgemma.offline';
 
 var
@@ -285,7 +295,7 @@ begin
      and (V <> '') and (V <> '0.0.0.0') then Result := False;
 end;
 
-// Ends a running MedGemma (its engine is a child of it and dies with it). Used before relocating or uninstalling.
+// Ends a running Clinora (its engine is a child of it and dies with it). Used before relocating or uninstalling.
 procedure StopRunningApp;
 begin
   RunHidden(ExpandConstant('{sys}\taskkill.exe'), '/F /T /IM medgemma-offline.exe');
@@ -338,7 +348,7 @@ begin
     // hard rule: < 4 GB installed RAM -> block, red text on this same page
     rbCpu.Enabled := False;
     rbGpu.Enabled := False;
-    lblWarn.Caption := 'This computer has only ' + KVal(Hw, 'total_gb') + ' GB of installed RAM. A minimum of ' + MIN_RAM_TEXT + ' is required, so MedGemma Offline cannot be installed.';
+    lblWarn.Caption := 'This computer has only ' + KVal(Hw, 'total_gb') + ' GB of installed RAM. A minimum of ' + MIN_RAM_TEXT + ' is required, so Clinora cannot be installed.';
     WizardForm.NextButton.Enabled := False;
     Exit;
   end;
@@ -653,9 +663,10 @@ var
 begin
   Netsh := ExpandConstant('{sys}\netsh.exe');
   Base := 'advfirewall firewall add rule name="' + FW_RULE + '" dir=out action=block enable=yes profile=any ' +
-          'description="Blocks all network access of the MedGemma inference engine. Removed when MedGemma Offline is uninstalled." program=';
+          'description="Blocks all network access of the Clinora inference engine. Removed when Clinora is uninstalled." program=';
   Failed := False;
   RunHidden(Netsh, 'advfirewall firewall delete rule name="' + FW_RULE + '"');   // a re-run / upgrade starts clean (no duplicate rules)
+  RunHidden(Netsh, 'advfirewall firewall delete rule name="' + FW_RULE_OLD + '"');   // ... and the rule of a pre-rename installation is not left behind
 
   Exe := ExpandConstant('{app}\backend\cpu\llama-server.exe');
   Rc := RunHidden(Netsh, Base + QuoteArg(Exe));
@@ -672,7 +683,7 @@ begin
 
   if Failed and (not WizardSilent) then
     MsgBox('The Windows Firewall rule that blocks network access for the AI engine could not be created (is the firewall managed by another product?). ' +
-           'MedGemma Offline works without any network connection; you may block llama-server.exe in your firewall yourself.', mbInformation, MB_OK);
+           'Clinora works without any network connection; you may block llama-server.exe in your firewall yourself.', mbInformation, MB_OK);
 end;
 
 // Installing into a DIFFERENT folder than before would leave the old copy behind, unregistered and never removed (same AppId = one Apps & features

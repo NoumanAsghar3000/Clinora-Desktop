@@ -6,10 +6,11 @@
 param([Parameter(Mandatory)][ValidateSet('installed','uninstalled')][string]$Phase, [Parameter(Mandatory)][string]$AppDir, [string]$Version = '', [switch]$DesktopIcon, [ValidateSet('cpu','gpu')][string]$Compute = 'cpu')
 $ErrorActionPreference = 'Stop'
 $key  = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{B7C0A3E4-5D2F-4A57-9F43-6D1E2F0C9A11}_is1'
-$menu = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\MedGemma Offline'
-$desk = Join-Path $env:PUBLIC 'Desktop\MedGemma Offline.lnk'
+$menu = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Clinora'
+$desk = Join-Path $env:PUBLIC 'Desktop\Clinora.lnk'
 $data = @("$env:APPDATA\com.nouman.medgemma.offline", "$env:LOCALAPPDATA\com.nouman.medgemma.offline")
-$fwName = 'MedGemma Offline engine (no network)'
+$fwName = 'Clinora engine (no network)'
+$fwNameOld = 'MedGemma Offline engine (no network)'   # name used before the application was renamed: must not survive an installation
 $fail = @(); function Need($ok, $msg) { if ($ok) { Write-Host "PASS  $msg" } else { Write-Host "FAIL  $msg"; $script:fail += $msg } }
 
 # Problems in the permissions of the install folder ($acl = Get-Acl result). Compared by SID, so it works on any Windows language.
@@ -48,14 +49,14 @@ if ($Phase -eq 'installed') {
   $k = Get-ItemProperty $key -ErrorAction SilentlyContinue
   Need ($null -ne $k) 'registered in Apps & features (Uninstall key exists)'
   if ($k) {
-    Need ($k.DisplayName -eq 'MedGemma Offline') "DisplayName = '$($k.DisplayName)'"
+    Need ($k.DisplayName -eq 'Clinora') "DisplayName = '$($k.DisplayName)'"
     if ($Version) { Need ($k.DisplayVersion -eq $Version) "DisplayVersion = '$($k.DisplayVersion)' (expected '$Version')" }
     Need ($k.Publisher -eq 'Nouman') "Publisher = '$($k.Publisher)'"
     Need (Test-Path ($k.UninstallString.Trim('"').Split('"')[0])) 'UninstallString points to an existing uninstaller'
   }
   Need ((Get-ChildItem (Split-Path $key) | Where-Object { $_.PSChildName -like '{B7C0A3E4*' }).Count -eq 1) 'exactly one uninstall entry (no duplicates after upgrade)'
-  Need (Test-Path "$menu\MedGemma Offline.lnk") 'Start Menu shortcut'
-  Need (Test-Path "$menu\Uninstall MedGemma Offline.lnk") 'Start Menu uninstall shortcut'
+  Need (Test-Path "$menu\Clinora.lnk") 'Start Menu shortcut'
+  Need (Test-Path "$menu\Uninstall Clinora.lnk") 'Start Menu uninstall shortcut'
   if ($DesktopIcon) { Need (Test-Path $desk) 'optional Desktop shortcut created (task selected)' } else { Need (-not (Test-Path $desk)) 'Desktop shortcut NOT created when the task is off' }
   foreach ($f in 'medgemma-offline.exe','unins000.exe','tools\mg-probe.exe','backend\cpu\llama-server.exe','backend\cpu\llama-server-impl.dll') { Need (Test-Path "$AppDir\$f") "installed file: $f" }
   if ($Compute -eq 'gpu') { Need (Test-Path "$AppDir\backend\vulkan\llama-server.exe") 'installed file: backend\vulkan\llama-server.exe (GPU install)' }
@@ -79,6 +80,7 @@ if ($Phase -eq 'installed') {
   if ($fwSvc -and $fwSvc.Status -eq 'Running' -and (Get-Command Get-NetFirewallRule -ErrorAction SilentlyContinue)) {
     $rules = @(Get-NetFirewallRule -DisplayName $fwName -ErrorAction SilentlyContinue)
     Need ($rules.Count -ge 1) "firewall: rule '$fwName' exists"
+    Need (@(Get-NetFirewallRule -DisplayName $fwNameOld -ErrorAction SilentlyContinue).Count -eq 0) "firewall: no leftover rule under the old name '$fwNameOld'"
     if ($rules.Count -ge 1) {
       Need (@($rules | Where-Object { "$($_.Direction)" -eq 'Outbound' -and "$($_.Action)" -eq 'Block' -and "$($_.Enabled)" -eq 'True' }).Count -eq $rules.Count) 'firewall: every rule is an ENABLED outbound BLOCK'
       $progs = @($rules | ForEach-Object { (Get-NetFirewallApplicationFilter -AssociatedNetFirewallRule $_).Program })

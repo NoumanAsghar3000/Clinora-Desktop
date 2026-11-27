@@ -28,7 +28,7 @@ def check(root: pathlib.Path):
                 if mm.find(b"Inno Setup Setup Data") < 0: errs.append(f"{e.name}: Inno Setup signature not found")
         size = e.stat().st_size; info.append(f"{e.name}: {size / MB:.1f} MB")
         if size < 5 * MB: errs.append(f"{e.name}: suspiciously small ({size} bytes)")
-        if not re.search(r"MedGemmaOffline-Setup-\d", e.name): errs.append(f"{e.name}: version missing from the file name")
+        if not re.search(r"Clinora-Setup-\d", e.name): errs.append(f"{e.name}: version missing from the file name")
         want = sums.get(e.name)
         if want is None: errs.append(f"{e.name}: no entry in SHA256SUMS.txt")
         elif want != sha(e): errs.append(f"{e.name}: SHA-256 mismatch with SHA256SUMS.txt")
@@ -41,12 +41,12 @@ def selftest():
         p = d / name; p.write_bytes((b"MZ" if mz else b"XX") + b"\0" * 100 + (b"Inno Setup Setup Data (6.3.1)" if inno else b"") + b"\0" * size); return p
     with tempfile.TemporaryDirectory() as t:
         t = pathlib.Path(t); a = t / "slim"; b = t / "bundled"; a.mkdir(); b.mkdir()
-        s = make(a, "MedGemmaOffline-Setup-1.0.0.exe", 8 * MB); w = make(b, "MedGemmaOffline-Setup-1.0.0-with-WebView2.exe", 120 * MB)
+        s = make(a, "Clinora-Setup-1.0.0.exe", 8 * MB); w = make(b, "Clinora-Setup-1.0.0-with-WebView2.exe", 120 * MB)
         (a / "SHA256SUMS.txt").write_text(f"{sha(s)}  {s.name}\n"); (b / "SHA256SUMS.txt").write_text(f"{sha(w)}  {w.name}\n")
         errs, _ = check(t); assert not errs, errs
-        w2 = make(b, "MedGemmaOffline-Setup-1.0.0-with-WebView2.exe", 120 * MB, mz=False); errs, _ = check(t); assert any("MZ" in e for e in errs), errs
-        w3 = make(b, "MedGemmaOffline-Setup-1.0.0-with-WebView2.exe", 120 * MB, inno=False); (b / "SHA256SUMS.txt").write_text(f"{sha(w3)}  {w3.name}\n"); errs, _ = check(t); assert any("Inno" in e for e in errs), errs
-        make(b, "MedGemmaOffline-Setup-1.0.0-with-WebView2.exe", 9 * MB); errs, _ = check(t); assert any("larger" in e for e in errs) or any("mismatch" in e for e in errs), errs
+        w2 = make(b, "Clinora-Setup-1.0.0-with-WebView2.exe", 120 * MB, mz=False); errs, _ = check(t); assert any("MZ" in e for e in errs), errs
+        w3 = make(b, "Clinora-Setup-1.0.0-with-WebView2.exe", 120 * MB, inno=False); (b / "SHA256SUMS.txt").write_text(f"{sha(w3)}  {w3.name}\n"); errs, _ = check(t); assert any("Inno" in e for e in errs), errs
+        make(b, "Clinora-Setup-1.0.0-with-WebView2.exe", 9 * MB); errs, _ = check(t); assert any("larger" in e for e in errs) or any("mismatch" in e for e in errs), errs
     print("selftest passed: good artifacts accepted; bad header / missing Inno signature / tiny bundle / checksum drift rejected")
 
 if __name__ == "__main__":

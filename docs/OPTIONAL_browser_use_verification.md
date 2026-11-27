@@ -12,7 +12,7 @@ Example task prompt (run it from your own environment, with your own key):
 
 > Open https://github.com/<owner>/<repo>/actions. Open the most recent run of the workflow "build-installer".
 > Report whether every job (verify-linux, ui-browser, build (slim), build (with-WebView2), verify-artifacts) has a green check.
-> In the run summary, download the artifacts "MedGemmaOffline-installer-slim", "MedGemmaOffline-installer-with-webview2", "test-evidence" and "ui-screenshots".
+> In the run summary, download the artifacts "Clinora-installer-slim", "Clinora-installer-with-webview2", "test-evidence" and "ui-screenshots".
 > Tell me the file names and sizes of the two .exe files and open the screenshots in "ui-screenshots" and "test-evidence" and describe what each shows.
 
 Then run `python tools/check_artifacts.py <download folder>` for the deterministic checks. I have **not** run browser-use here.

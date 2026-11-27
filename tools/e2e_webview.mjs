@@ -269,7 +269,7 @@ try {
   try { const d = await PDFDocument.load(pdf); check("saved PDF is a valid document", d.getPageCount() >= 1, `${d.getPageCount()} page(s), title='${d.getTitle()}'`); } catch (e) { check("saved PDF is a valid document", false, e.message); }
   try {
     const { text: pt } = await pdfText(PDF_OUT);
-    for (const k of ["MEDICAL ANALYSIS REPORT", "CI Test Patient", "MRN-0001", "FINDINGS", "IMPRESSION", "RECOMMENDATIONS", "labs.csv", "history.txt", "discharge.pdf", "referral.docx", "MedGemma", "decision support"])
+    for (const k of ["MEDICAL ANALYSIS REPORT", "CI Test Patient", "MRN-0001", "FINDINGS", "IMPRESSION", "RECOMMENDATIONS", "labs.csv", "history.txt", "discharge.pdf", "referral.docx", "MedGemma", "Clinora", "decision support"])
       check(`PDF contains: ${k}`, pt.includes(k), "");
     check("PDF shows a timestamp", /20\d\d-\d\d-\d\d \d\d:\d\d UTC/.test(pt), "");
   } catch (e) { check("PDF text extraction", false, e.message); }
