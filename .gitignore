@@ -17,3 +17,9 @@
 WINDOWS_CERTIFICATE*.txt
 *.pfx.b64
 codesign*
+
+# Linux signing material (tools/new_linux_gpg_key.sh writes these: never commit them)
+gpg-key/
+LINUX_GPG_PRIVATE_KEY*.txt
+LINUX_GPG_PASSPHRASE*.txt
+*.gpg
