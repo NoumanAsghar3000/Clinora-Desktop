@@ -1,15 +1,10 @@
-//! Model discovery + "largest MedGemma multimodal variant that fits" selection.
+//! Model discovery. Detection is by CONTENT: the GGUF header (architecture, layer count, embedding width, projector width, file type)
+//! decides which family (27B / 4B) and which precision (8-bit / 16-bit) a file is. File names and folders are only a hint for files
+//! whose header says nothing, so your own fine-tunes work whatever they are called and whatever size they have.
 //!
-//! Detection is by CONTENT: the GGUF header (architecture, layer count, embedding width, projector width, file type)
-//! decides which family (27B / 4B) and which precision (8-bit / 16-bit ...) a file is. File names and folders are only a
-//! hint for files whose header says nothing, so your own fine-tunes work whatever they are called and whatever size they have.
-//!
-//! Priority (strict), each family independent of the other:
-//!   1. MedGemma 27B *multimodal* (GGUF + its own mmproj). Within a family 8-bit comes first, then 16-bit, then the
-//!      other quantizations (largest first); a variant is used when its WORST-CASE speed is usable.
-//!   2. MedGemma 4B multimodal (same rule).
-//!   3. MedGemma 4B text-only (only if no 4B mmproj exists; flagged in the plan).
-use crate::{gguf, plan, GIB};
+//! There is no automatic selection: the user picks the family and the precision (see `requirements`), and `find` returns the file
+//! for that pick. Which pick is allowed on this computer is decided by the fixed memory table in `requirements`, never by free RAM.
+use crate::{gguf, requirements::{Precision, ALL_CHOICES}};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 
@@ -17,9 +12,6 @@ use std::path::{Path, PathBuf};
 pub enum Family { G27, G4 }
 impl Family {
     pub fn label(self) -> &'static str { match self { Family::G27 => "MedGemma 27B", Family::G4 => "MedGemma 4B" } }
-    pub fn layers(self) -> u64 { match self { Family::G27 => 62, Family::G4 => 34 } }
-    /// KV cache + compute buffers + vision encoder activations at our context size.
-    pub fn overhead(self) -> u64 { match self { Family::G27 => GIB * 3 / 2, Family::G4 => GIB * 3 / 4 } }
     pub fn ctx(self) -> u32 { match self { Family::G27 => 8192, Family::G4 => 16384 } }
 }
 
@@ -136,6 +128,7 @@ fn is_split_part(name: &str) -> bool {
 }
 
 fn human_bytes(b: u64) -> String {
+    const GIB: u64 = 1 << 30;
     if b >= GIB { format!("{:.2} GB", b as f64 / GIB as f64) } else { format!("{:.1} MB", b as f64 / (1u64 << 20) as f64) }
 }
 
@@ -206,41 +199,19 @@ pub fn enrich(inv: &mut Inventory) {
 pub struct Plan {
     pub family: Family,
     pub family_label: String,
+    pub precision: Precision,
     pub model: PathBuf,
     pub mmproj: Option<PathBuf>,
     pub quant: String,
     pub model_bytes: u64,
     pub mmproj_bytes: u64,
-    /// Host RAM that will be resident (weights share + overhead).
-    pub required: u64,
-    pub budget: u64,
     pub multimodal: bool,
     pub ctx: u32,
-    /// 0 = CPU, 1..=998 = that many layers, 999 = all layers in VRAM.
-    pub n_gpu_layers: u32,
     pub note: String,
-    pub placement: plan::Placement,
-    /// True when the user forced this variant even though the planner rated it below MIN_TPS.
-    pub forced: bool,
 }
+impl Serialize for Precision { fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> { s.serialize_str(self.id()) } }
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum SelectError {
-    /// No usable MedGemma GGUF found in the folder.
-    NoModels(String),
-    /// Models exist, but none reaches MIN_TPS on this machine.
-    TooSlow { best_tps: f64, budget: u64 },
-}
-impl std::fmt::Display for SelectError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            SelectError::NoModels(s) => write!(f, "{s}"),
-            SelectError::TooSlow { best_tps, budget } => write!(
-                f, "No installed MedGemma variant reaches the minimum usable speed ({:.1} tokens/s) on this computer. The best estimate is {:.2} tokens/s with {:.1} GB of usable RAM. Close other programs, add RAM/VRAM, put the model on a faster drive, or add a smaller quantization (for example the 4B model) to the model folder.",
-                plan::MIN_TPS, best_tps, *budget as f64 / GIB as f64),
-        }
-    }
-}
+fn name_of(f: &GgufFile) -> String { f.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default() }
 
 fn best_mmproj(inv: &Inventory, fam: Family) -> Option<&GgufFile> {
     let rank = |f: &GgufFile| match f.quant.as_str() { "F16" => 0, "BF16" => 1, "Q8_0" => 2, _ => 3 };
@@ -252,81 +223,50 @@ fn best_mmproj(inv: &Inventory, fam: Family) -> Option<&GgufFile> {
         })
 }
 
-/// Machine description handed to the planner.
-#[derive(Debug, Clone, Copy)]
-pub struct Machine { pub budget: u64, pub compute: Compute, pub vram: u64, pub bw: plan::Bandwidth }
-
-fn build_plan(fam: Family, m: &GgufFile, mm: Option<&GgufFile>, mc: &Machine, forced: bool) -> Plan {
-    let mm_bytes = mm.map(|x| x.size).unwrap_or(0);
-    let gpu = mc.compute == Compute::Gpu && mc.vram > 0;
-    let pl = plan::estimate(&plan::Input { model_bytes: m.size, mmproj_bytes: mm_bytes, overhead: fam.overhead(), ram_budget: mc.budget, vram: if gpu { mc.vram } else { 0 } }, &mc.bw);
-    let n_gpu_layers = if !gpu { 0 } else if pl.gpu_fraction >= 1.0 { 999 } else { (fam.layers() as f64 * pl.gpu_fraction).floor() as u32 };
+fn build_plan(fam: Family, prec: Precision, m: &GgufFile, mm: Option<&GgufFile>) -> Plan {
     let mut note = String::new();
     if mm.is_none() { note = "No vision projector (mmproj) found for this model: running TEXT-ONLY (images/PDF pages will be ignored).".into(); }
     if !m.warnings.is_empty() { if !note.is_empty() { note.push(' '); } note.push_str(&m.warnings.join("; ")); }
     Plan {
-        family: fam, family_label: fam.label().into(), model: m.path.clone(), mmproj: mm.map(|x| x.path.clone()), quant: m.quant.clone(),
-        model_bytes: m.size, mmproj_bytes: mm_bytes, required: pl.ram_bytes + fam.overhead(), budget: mc.budget, multimodal: mm.is_some(),
-        ctx: fam.ctx(), n_gpu_layers, note, placement: pl, forced,
+        family: fam, family_label: fam.label().into(), precision: prec, model: m.path.clone(), mmproj: mm.map(|x| x.path.clone()), quant: m.quant.clone(),
+        model_bytes: m.size, mmproj_bytes: mm.map(|x| x.size).unwrap_or(0), multimodal: mm.is_some(), ctx: fam.ctx(), note,
     }
 }
 
-/// Preference inside one family: 8-bit first (near-lossless at half the memory and twice the speed of 16-bit), then 16-bit,
-/// then 32-bit, then every other quantization. Equal rank: the larger file first.
-fn precision_rank(quant: &str) -> u8 {
-    match quant { "Q8_0" | "Q8_K_XL" => 0, "F16" | "BF16" => 1, "F32" => 2, _ => 3 }
+/// The file for one explicit choice (family + precision), or None when the folder has no usable file for it.
+/// 27B additionally needs its own vision projector (a text-only 27B is never offered); 4B without a projector runs text-only (flagged in the note).
+pub fn find(inv: &Inventory, fam: Family, prec: Precision) -> Option<Plan> {
+    let mm = best_mmproj(inv, fam);
+    if mm.is_none() && fam == Family::G27 { return None; }
+    inv.files.iter()
+        .filter(|f| !f.is_mmproj && f.family == Some(fam) && !f.text_only && f.problem.is_none() && Precision::of_quant(&f.quant) == Some(prec))
+        .min_by(|a, b| Precision::rank(&a.quant).cmp(&Precision::rank(&b.quant)).then(b.size.cmp(&a.size)).then(a.path.cmp(&b.path)))
+        .map(|m| build_plan(fam, prec, m, mm))
 }
 
-/// Every installed variant with its placement/speed estimate (for the installer text and the in-app selector).
-pub fn variants(inv: &Inventory, mc: &Machine) -> Vec<Plan> {
-    let mut out = vec![];
-    for fam in [Family::G27, Family::G4] {
-        let mm = best_mmproj(inv, fam);
-        if mm.is_none() && fam == Family::G27 { continue; }
-        let mut ms: Vec<&GgufFile> = inv.files.iter().filter(|f| !f.is_mmproj && f.family == Some(fam) && !f.text_only && f.problem.is_none()).collect();
-        ms.sort_by(|a, b| precision_rank(&a.quant).cmp(&precision_rank(&b.quant)).then(b.size.cmp(&a.size)));
-        for m in ms { out.push(build_plan(fam, m, mm, mc, false)); }
-    }
-    out
-}
+/// Every selectable variant that is present in the folder, in the fixed order 4B 8-bit, 4B 16-bit, 27B 8-bit, 27B 16-bit.
+pub fn variants(inv: &Inventory) -> Vec<Plan> { ALL_CHOICES.iter().filter_map(|(f, p)| find(inv, *f, *p)).collect() }
 
-/// Automatic policy:
-///   1. MedGemma 27B multimodal: the preferred precision (8-bit, then 16-bit, then the other quantizations) whose WORST-CASE
-///      estimated speed is >= MIN_TPS.
-///   2. else MedGemma 4B, same rule (the only fallback). Each family is independent: a folder with only one of them works.
-/// The worst case (a dense model scanned cyclically through a too-small page cache gets no hits) is used so that
-/// the automatic choice never gambles on optimistic cache behaviour; a user can still force any variant
-/// (`plan_for`) and sees the best-worst range. Returns Err(TooSlow) when nothing qualifies.
-pub fn choose(inv: &Inventory, mc: &Machine) -> Result<Plan, SelectError> {
-    let all = variants(inv, mc);
-    if all.is_empty() {
-        let has27 = inv.files.iter().any(|f| !f.is_mmproj && f.family == Some(Family::G27) && !f.text_only);
-        let problems: Vec<String> = inv.files.iter().filter_map(|f| f.problem.as_ref().map(|p| format!("{}: {}", f.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), p))).collect();
-        if !problems.is_empty() { return Err(SelectError::NoModels(format!("The model files in this folder cannot be used - {}", problems.join(" | ")))); }
-        let projectors: Vec<String> = inv.files.iter().filter(|f| f.is_mmproj && f.problem.is_none()).map(|f| format!("{} is a {} projector",
-            f.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
-            f.family.map(|x| x.label().trim_start_matches("MedGemma ").to_string()).unwrap_or_else(|| "unidentified".into()))).collect();
-        return Err(SelectError::NoModels(if has27 {
-            format!("MedGemma 27B weights found but no vision projector (mmproj) that matches 27B was found{} - 27B is skipped because it would not be multimodal, and no 4B model is present.",
-                if projectors.is_empty() { String::new() } else { format!(" (found: {})", projectors.join("; ")) })
-        } else if inv.files.iter().any(|f| !f.is_mmproj && f.text_only) {
-            let names: Vec<String> = inv.files.iter().filter(|f| !f.is_mmproj && f.text_only).map(|f| f.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()).collect();
-            format!("Only text-only model files were found ({}): they cannot read images, so they are not used. If this is your own multimodal fine-tune, rename the file so its name does not contain the word 'text'.", names.join(", "))
-        } else { "No MedGemma .gguf model files were found in this folder.".into() }));
-    }
-    let best = all.iter().map(|p| p.placement.tps_best).fold(0.0, f64::max);   // reported in the error only
-    for fam in [Family::G27, Family::G4] {
-        if let Some(p) = all.iter().find(|p| p.family == fam && p.placement.tps_worst >= plan::MIN_TPS) { return Ok(p.clone()); }
-    }
-    Err(SelectError::TooSlow { best_tps: best, budget: mc.budget })
-}
+/// Starting point when the user has not chosen yet: the first variant that is PRESENT, in the fixed order above (never based on RAM).
+pub fn default_choice(inv: &Inventory) -> Option<(Family, Precision)> { variants(inv).first().map(|p| (p.family, p.precision)) }
 
-/// The user (or a saved setting) explicitly picked a file: honour it, flag it if the planner rates it too slow.
-pub fn plan_for(inv: &Inventory, file_name: &str, mc: &Machine) -> Option<Plan> {
-    variants(inv, mc).into_iter().find(|p| p.model.file_name().map(|n| n.to_string_lossy() == file_name).unwrap_or(false))
-        .map(|mut p| { p.forced = p.placement.tps_worst < plan::MIN_TPS; p })
+/// Why the folder offers nothing usable (shown in the "Backend model files not found" dialog).
+pub fn explain_empty(inv: &Inventory) -> String {
+    let has27 = inv.files.iter().any(|f| !f.is_mmproj && f.family == Some(Family::G27) && !f.text_only && Precision::of_quant(&f.quant).is_some());
+    let problems: Vec<String> = inv.files.iter().filter_map(|f| f.problem.as_ref().map(|p| format!("{}: {}", name_of(f), p))).collect();
+    if !problems.is_empty() { return format!("The model files in this folder cannot be used - {}", problems.join(" | ")); }
+    let projectors: Vec<String> = inv.files.iter().filter(|f| f.is_mmproj && f.problem.is_none()).map(|f| format!("{} is a {} projector", name_of(f),
+        f.family.map(|x| x.label().trim_start_matches("MedGemma ").to_string()).unwrap_or_else(|| "unidentified".into()))).collect();
+    if has27 {
+        format!("MedGemma 27B weights found but no vision projector (mmproj) that matches 27B was found{} - 27B is skipped because it would not be multimodal, and no 4B model is present.",
+            if projectors.is_empty() { String::new() } else { format!(" (found: {})", projectors.join("; ")) })
+    } else if inv.files.iter().any(|f| !f.is_mmproj && f.text_only) {
+        let names: Vec<String> = inv.files.iter().filter(|f| !f.is_mmproj && f.text_only).map(name_of).collect();
+        format!("Only text-only model files were found ({}): they cannot read images, so they are not used. If this is your own multimodal fine-tune, rename the file so its name does not contain the word 'text'.", names.join(", "))
+    } else if inv.files.iter().any(|f| !f.is_mmproj) {
+        "No 8-bit (Q8_0) or 16-bit (F16 / BF16) MedGemma 4B or 27B model file was found in this folder. Other quantizations (Q4, Q5, ...) are not used.".into()
+    } else { "No MedGemma .gguf model files were found in this folder.".into() }
 }
-
 
 /// Readiness of one family, judged from the FILES alone (not from this PC's memory).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -422,22 +362,16 @@ mod tests {
     }
 
     use super::*;
-    use crate::plan::Bandwidth;
     use std::path::PathBuf;
-    const NVME: Bandwidth = Bandwidth { ram_gbps: 40.0, disk_mbps: 3000.0 };
-    const USB: Bandwidth = Bandwidth { ram_gbps: 40.0, disk_mbps: 200.0 };
+    const GIB: u64 = 1 << 30;
     fn f(name: &str, gb: f64) -> GgufFile { classify(Path::new(name), (gb * GIB as f64) as u64).unwrap() }
     fn inv() -> Inventory {
         Inventory { files: vec![
-            f("medgemma-27b-it-Q8_0.gguf", 28.7), f("medgemma-27b-it-Q5_K_M.gguf", 19.3),
-            f("medgemma-27b-it-Q4_K_M.gguf", 16.5), f("medgemma-27b-it-Q3_K_M.gguf", 13.5),
+            f("medgemma-27b-it-Q8_0.gguf", 28.7), f("medgemma-27b-it-F16.gguf", 54.0), f("medgemma-27b-it-Q4_K_M.gguf", 16.5),
             f("mmproj-medgemma-27b-it-F16.gguf", 0.9),
-            f("medgemma-4b-it-Q8_0.gguf", 4.1), f("medgemma-4b-it-Q4_K_M.gguf", 2.5),
+            f("medgemma-4b-it-Q8_0.gguf", 4.1), f("medgemma-4b-it-Q4_K_M.gguf", 2.5), f("medgemma-4b-it-F16.gguf", 7.8),
             f("mmproj-medgemma-4b-it-F16.gguf", 0.85),
         ]}
-    }
-    fn m(budget_gb: f64, compute: Compute, vram_gb: f64, bw: Bandwidth) -> Machine {
-        Machine { budget: (budget_gb * GIB as f64) as u64, compute, vram: (vram_gb * GIB as f64) as u64, bw }
     }
     #[test] fn classifies() {
         let a = f("medgemma-27b-it-Q4_K_M.gguf", 1.0);
@@ -460,39 +394,6 @@ mod tests {
         for (dest, fixture) in files { let p = root.join(dest); std::fs::create_dir_all(p.parent().unwrap()).unwrap(); std::fs::copy(data.join(fixture), p).unwrap(); }
         root
     }
-    #[test] fn the_required_models_27b_4b_layout_loads_and_prefers_27b() {
-        let d = layout("ok", &[("models/27b/medgemma-27b-it-Q8_0.gguf", "hdr-27b-q8.gguf"), ("models/27b/mmproj-F16.gguf", "hdr-clip-5376.gguf"),
-                               ("models/4b/medgemma-4b-it-Q4_K_M.gguf", "hdr-4b-q4km.gguf"), ("models/4b/mmproj-F16.gguf", "hdr-clip-2560.gguf")]);
-        let inv = scan(&d.join("models")).unwrap();
-        assert!(inv.files.iter().all(|f| f.problem.is_none()), "{:?}", inv.files.iter().map(|f| (&f.path, &f.problem)).collect::<Vec<_>>());
-        let vs = variants(&inv, &m(60.0, Compute::Cpu, 0.0, NVME)); assert!(vs.iter().all(|p| p.multimodal) && vs.len() == 2);
-        // the two same-named mmproj files were paired by FOLDER, and both validated by header geometry
-        assert_eq!(choose(&inv, &m(60.0, Compute::Cpu, 0.0, NVME)).unwrap().family, Family::G27);
-    }
-    #[test] fn a_mismatched_pair_is_reported_precisely_and_selection_falls_back_to_4b() {
-        // user copied the 4B mmproj into the 27b folder: the CONTENT says it is a 4B projector, so 27B has no projector of its own
-        let d = layout("bad", &[("models/27b/medgemma-27b-it-Q8_0.gguf", "hdr-27b-q8.gguf"), ("models/27b/mmproj-F16.gguf", "hdr-clip-2560.gguf"),
-                                ("models/4b/medgemma-4b-it-Q4_K_M.gguf", "hdr-4b-q4km.gguf"), ("models/4b/mmproj-F16.gguf", "hdr-clip-2560.gguf")]);
-        let inv = scan(&d.join("models")).unwrap();
-        let wrong = inv.files.iter().find(|f| f.is_mmproj && f.path.starts_with(d.join("models").join("27b"))).unwrap();
-        assert_eq!(wrong.family, Some(Family::G4));
-        assert!(wrong.warnings.iter().any(|w| w.contains("content")), "{:?}", wrong.warnings);
-        let p = choose(&inv, &m(60.0, Compute::Cpu, 0.0, NVME)).unwrap();
-        assert_eq!(p.family, Family::G4);
-        assert!(variants(&inv, &m(60.0, Compute::Cpu, 0.0, NVME)).iter().all(|v| v.family == Family::G4));
-        // only the 27B with the wrong projector present -> a precise error, not a crash
-        let only = layout("bad2", &[("models/27b/medgemma-27b-it-Q8_0.gguf", "hdr-27b-q8.gguf"), ("models/27b/mmproj-F16.gguf", "hdr-clip-2560.gguf")]);
-        let e = choose(&scan(&only.join("models")).unwrap(), &m(60.0, Compute::Cpu, 0.0, NVME)).unwrap_err().to_string();
-        assert!(e.contains("27B") && e.contains("4B projector"), "{e}");
-    }
-    #[test] fn a_27b_file_in_the_4b_folder_and_a_plain_gemma3_are_caught() {
-        let d = layout("misplaced", &[("models/4b/medgemma-4b-it-Q8_0.gguf", "hdr-27b-q8.gguf"), ("models/4b/mmproj-F16.gguf", "hdr-clip-2560.gguf")]);
-        let e = choose(&scan(&d.join("models")).unwrap(), &m(60.0, Compute::Cpu, 0.0, NVME)).unwrap_err().to_string();
-        assert!(e.contains("62 layers") || e.contains("27B"), "{e}");
-        let g = layout("plain", &[("models/27b/gemma-3-27b-it-Q8_0.gguf", "hdr-gemma3-27b-plain.gguf"), ("models/27b/mmproj-model-f16.gguf", "hdr-clip-5376.gguf")]);
-        let p = choose(&scan(&g.join("models")).unwrap(), &m(60.0, Compute::Cpu, 0.0, NVME)).unwrap();
-        assert!(p.note.contains("general Gemma 3"), "{}", p.note);
-    }
     #[test] fn real_fixture_files_are_validated_by_content() {
         let d = std::env::temp_dir().join(format!("mg_enrich_{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(d.join("4b")).unwrap();
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
@@ -501,7 +402,7 @@ mod tests {
         let inv = scan(&d).unwrap();
         assert!(inv.files.iter().all(|f| f.problem.is_none()));
         let mm = inv.files.iter().find(|f| f.is_mmproj).unwrap(); assert_eq!((mm.family, mm.quant.as_str()), (Some(Family::G4), "F16"));
-        assert!(variants(&inv, &m(8.0, Compute::Cpu, 0.0, NVME)).iter().all(|p| p.multimodal));
+        assert!(variants(&inv).iter().all(|p| p.multimodal));
     }
     #[test] fn every_known_hugging_face_file_name_is_recognised() {
         // (path, is_mmproj, family, quant)
@@ -538,88 +439,76 @@ mod tests {
         assert!(classify(Path::new("models/27b/medgemma-27b-text-it-Q4_K_M.gguf"), 1).unwrap().text_only);   // text-only 27B is never chosen
         assert!(!classify(Path::new("models/27b/contextual-mammo-27b-Q8_0.gguf"), 1).unwrap().text_only);    // "context" is not "text"
     }
-    #[test] fn your_own_fine_tuned_files_with_arbitrary_names_work_when_the_headers_are_right() {
-        // names say nothing about size or family; folder says nothing either (flat folder): the HEADERS decide
-        let d = layout("ft_flat", &[("mine/mammo-ft-q8_0.gguf", "hdr-27b-q8.gguf"), ("mine/mammo-ft-mmproj-f16.gguf", "hdr-clip-5376.gguf"),
-                                    ("mine/breast-4b-bf16.gguf", "hdr-4b-q4km.gguf"), ("mine/breast-mmproj.gguf", "hdr-clip-2560.gguf")]);
-        let inv = scan(&d.join("mine")).unwrap();
-        let big = inv.files.iter().find(|f| f.path.ends_with("mammo-ft-q8_0.gguf")).unwrap(); assert_eq!(big.family, Some(Family::G27));
-        let mm4 = inv.files.iter().find(|f| f.path.ends_with("breast-mmproj.gguf")).unwrap(); assert_eq!((mm4.is_mmproj, mm4.family), (true, Some(Family::G4)));
-        assert!(inv.files.iter().all(|f| f.problem.is_none()), "{:?}", inv.files.iter().map(|f| (&f.path, &f.problem)).collect::<Vec<_>>());
-        let vs = variants(&inv, &m(80.0, Compute::Cpu, 0.0, NVME));
-        assert_eq!(vs.len(), 2); assert!(vs.iter().all(|p| p.multimodal));           // each model got ITS OWN projector (by projector width)
-        assert!(vs.iter().any(|p| p.family == Family::G27 && p.mmproj.as_ref().unwrap().ends_with("mammo-ft-mmproj-f16.gguf")));
-        assert!(vs.iter().any(|p| p.family == Family::G4 && p.mmproj.as_ref().unwrap().ends_with("breast-mmproj.gguf")));
-        assert!(vs.iter().all(|p| !p.note.contains("not MedGemma")), "model names contain MedGemma, so no naming warning expected");
-    }
     #[test] fn split_gguf_parts_are_rejected_with_advice() {
         assert!(is_split_part("gemma-3-27b-it-f16-00001-of-00002.gguf") && is_split_part("model-00002-of-00010.gguf"));
         assert!(!is_split_part("medgemma-27b-it-Q8_0.gguf") && !is_split_part("mmproj-F16.gguf"));
-        let d = std::env::temp_dir().join(format!("mg_split_{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(d.join("27b")).unwrap();
-        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
-        std::fs::copy(data.join("hdr-27b-q8.gguf"), d.join("27b/medgemma-27b-it-Q8_0-00001-of-00002.gguf")).unwrap();
-        std::fs::copy(data.join("hdr-clip-5376.gguf"), d.join("27b/mmproj-F16.gguf")).unwrap();
-        let e = choose(&scan(&d).unwrap(), &m(60.0, Compute::Cpu, 0.0, NVME)).unwrap_err().to_string();
-        assert!(e.contains("SPLIT GGUF") && e.contains("single-file"), "{e}");
+        let d = layout("split", &[("27b/medgemma-27b-it-Q8_0-00001-of-00002.gguf", "hdr-27b-q8.gguf"), ("27b/mmproj-F16.gguf", "hdr-clip-5376.gguf")]);
+        let inv = scan(&d).unwrap();
+        assert!(variants(&inv).is_empty());
+        let e = explain_empty(&inv); assert!(e.contains("SPLIT GGUF") && e.contains("single-file"), "{e}");
     }
-    #[test] fn big_ram_picks_27b_8bit() {
-        let p = choose(&inv(), &m(40.0, Compute::Cpu, 0.0, NVME)).unwrap();
-        assert_eq!((p.family, p.quant.as_str()), (Family::G27, "Q8_0")); assert_eq!(p.placement.streamed_bytes, 0);
+
+    // ---- explicit selection (no automatic policy) ----
+    #[test] fn find_returns_exactly_the_file_for_the_explicit_choice() {
+        let i = inv();
+        let a = find(&i, Family::G27, Precision::Bit8).unwrap(); assert!(a.model.ends_with("medgemma-27b-it-Q8_0.gguf") && a.multimodal);
+        let b = find(&i, Family::G27, Precision::Bit16).unwrap(); assert!(b.model.ends_with("medgemma-27b-it-F16.gguf"));
+        let c = find(&i, Family::G4, Precision::Bit8).unwrap(); assert!(c.model.ends_with("medgemma-4b-it-Q8_0.gguf"));
+        let d = find(&i, Family::G4, Precision::Bit16).unwrap(); assert!(d.model.ends_with("medgemma-4b-it-F16.gguf"));
     }
-    #[test] fn eight_bit_is_preferred_over_sixteen_bit_in_each_family_and_16bit_alone_still_works() {
-        let mut i = inv(); i.files.push(f("medgemma-27b-it-F16.gguf", 54.0)); i.files.push(f("medgemma-4b-it-F16.gguf", 7.8));
-        let big = m(120.0, Compute::Cpu, 0.0, NVME);
-        let vs = variants(&i, &big);
-        assert_eq!(vs.iter().find(|p| p.family == Family::G27).unwrap().quant, "Q8_0");
-        assert_eq!(vs.iter().find(|p| p.family == Family::G4).unwrap().quant, "Q8_0");
-        assert_eq!(choose(&i, &big).unwrap().quant, "Q8_0");
-        assert!(vs.iter().any(|p| p.quant == "F16" && p.family == Family::G27), "16-bit stays selectable");
-        let only16 = Inventory { files: vec![f("mine-27b-F16.gguf", 54.0), f("mmproj-mine-27b-F16.gguf", 0.9)] };
-        let p = choose(&only16, &big).unwrap(); assert_eq!((p.family, p.quant.as_str()), (Family::G27, "F16"));
+    #[test] fn other_quantizations_are_never_offered() {
+        let only_q4 = Inventory { files: vec![f("medgemma-4b-it-Q4_K_M.gguf", 2.5), f("mmproj-medgemma-4b-it-F16.gguf", 0.85), f("medgemma-27b-it-Q4_K_M.gguf", 16.5), f("mmproj-medgemma-27b-it-F16.gguf", 0.9)] };
+        assert!(variants(&only_q4).is_empty()); assert!(default_choice(&only_q4).is_none());
+        assert!(explain_empty(&only_q4).contains("8-bit"), "{}", explain_empty(&only_q4));
+    }
+    #[test] fn variants_come_in_the_fixed_order_and_the_default_is_the_first_present_one_never_by_ram() {
+        let v: Vec<_> = variants(&inv()).iter().map(|p| (p.family, p.precision)).collect();
+        assert_eq!(v, vec![(Family::G4, Precision::Bit8), (Family::G4, Precision::Bit16), (Family::G27, Precision::Bit8), (Family::G27, Precision::Bit16)]);
+        assert_eq!(default_choice(&inv()), Some((Family::G4, Precision::Bit8)));
+        let only27 = Inventory { files: inv().files.into_iter().filter(|x| x.family == Some(Family::G27)).collect() };
+        assert_eq!(default_choice(&only27), Some((Family::G27, Precision::Bit8)));
+    }
+    #[test] fn a_missing_27b_projector_removes_27b_but_4b_without_projector_stays_text_only() {
+        let mut i = inv(); i.files.retain(|x| !(x.is_mmproj && x.family == Some(Family::G27)));
+        assert!(find(&i, Family::G27, Precision::Bit8).is_none());
+        i.files.retain(|x| !(x.is_mmproj && x.family == Some(Family::G4)));
+        let p = find(&i, Family::G4, Precision::Bit8).unwrap(); assert!(!p.multimodal && p.note.contains("TEXT-ONLY"));
+    }
+    #[test] fn text_only_27b_is_never_used() {
+        let i = Inventory { files: vec![f("medgemma-27b-text-it-Q8_0.gguf", 28.0), f("mmproj-medgemma-27b-it-F16.gguf", 0.9)] };
+        assert!(find(&i, Family::G27, Precision::Bit8).is_none()); assert!(explain_empty(&i).contains("text-only"));
+    }
+    #[test] fn q8_k_xl_counts_as_8bit_and_bf16_as_16bit_and_the_canonical_tag_wins_a_tie() {
+        let i = Inventory { files: vec![f("medgemma-4b-it-UD-Q8_K_XL.gguf", 5.0), f("medgemma-4b-it-Q8_0.gguf", 4.1), f("medgemma-4b-it-bf16.gguf", 7.8), f("mmproj-F16.gguf", 0.8)] };
+        assert!(find(&i, Family::G4, Precision::Bit8).unwrap().model.ends_with("medgemma-4b-it-Q8_0.gguf"));
+        assert!(find(&i, Family::G4, Precision::Bit16).unwrap().model.ends_with("medgemma-4b-it-bf16.gguf"));
+    }
+    #[test] fn the_required_layout_pairs_each_family_with_its_own_projector() {
+        let d = layout("ok", &[("models/27b/medgemma-27b-it-Q8_0.gguf", "hdr-27b-q8.gguf"), ("models/27b/mmproj-F16.gguf", "hdr-clip-5376.gguf"),
+                               ("models/4b/medgemma-4b-it-Q4_K_M.gguf", "hdr-4b-q4km.gguf"), ("models/4b/mmproj-F16.gguf", "hdr-clip-2560.gguf")]);
+        let inv = scan(&d.join("models")).unwrap();
+        assert!(inv.files.iter().all(|f| f.problem.is_none()));
+        let p = find(&inv, Family::G27, Precision::Bit8).unwrap(); assert!(p.multimodal && p.mmproj.unwrap().to_string_lossy().contains("27b"));
+        assert!(find(&inv, Family::G4, Precision::Bit8).is_none(), "the 4B file here is Q4_K_M: not selectable");
+    }
+    #[test] fn a_27b_projector_in_the_wrong_place_is_reported_and_27b_is_unavailable() {
+        let d = layout("bad", &[("models/27b/medgemma-27b-it-Q8_0.gguf", "hdr-27b-q8.gguf"), ("models/27b/mmproj-F16.gguf", "hdr-clip-2560.gguf")]);
+        let inv = scan(&d.join("models")).unwrap();
+        assert!(find(&inv, Family::G27, Precision::Bit8).is_none());
+        let e = explain_empty(&inv); assert!(e.contains("27B") && e.contains("4B projector"), "{e}");
+    }
+    #[test] fn a_27b_file_in_the_4b_folder_is_caught() {
+        let d = layout("misplaced", &[("models/4b/medgemma-4b-it-Q8_0.gguf", "hdr-27b-q8.gguf"), ("models/4b/mmproj-F16.gguf", "hdr-clip-2560.gguf")]);
+        let e = explain_empty(&scan(&d.join("models")).unwrap()); assert!(e.contains("62 layers") || e.contains("27B"), "{e}");
+    }
+    #[test] fn own_fine_tunes_with_arbitrary_names_are_found_by_header() {
+        let d = layout("ft_flat", &[("mine/mammo-ft-q8_0.gguf", "hdr-27b-q8.gguf"), ("mine/mammo-ft-mmproj-f16.gguf", "hdr-clip-5376.gguf")]);
+        let inv = scan(&d.join("mine")).unwrap();
+        let p = find(&inv, Family::G27, Precision::Bit8).unwrap(); assert!(p.mmproj.unwrap().ends_with("mammo-ft-mmproj-f16.gguf"));
     }
     #[test] fn a_wrong_file_name_never_overrides_the_header() {
         let d = layout("swapped", &[("mix/medgemma-4b-it-Q8_0.gguf", "hdr-27b-q8.gguf"), ("mix/mmproj-medgemma-4b-it-F16.gguf", "hdr-clip-5376.gguf")]);
         let inv = scan(&d.join("mix")).unwrap();
-        let model = inv.files.iter().find(|f| !f.is_mmproj).unwrap();
-        assert_eq!(model.family, Some(Family::G27), "62 layers = 27B whatever the name claims");
-        assert!(model.warnings.iter().any(|w| w.contains("content")), "{:?}", model.warnings);
-        assert_eq!(choose(&inv, &m(80.0, Compute::Cpu, 0.0, NVME)).unwrap().family, Family::G27);
-    }
-    #[test] fn medium_ram_steps_down_to_the_largest_quant_that_is_still_usable() {
-        // 21 GB budget: Q8/Q5 exceed RAM -> worst case re-reads everything each token (< MIN_TPS) -> Q4_K_M stays resident
-        let p = choose(&inv(), &m(21.0, Compute::Cpu, 0.0, NVME)).unwrap();
-        assert_eq!(p.quant, "Q4_K_M", "{:?}", p.placement);
-    }
-    #[test] fn the_8gb_target_falls_back_to_4b_with_fast_nvme_and_certainly_with_usb() {
-        for bw in [NVME, USB] {
-            let p = choose(&inv(), &m(7.0, Compute::Cpu, 0.0, bw)).unwrap();
-            assert_eq!(p.family, Family::G4); assert!(p.multimodal);
-        }
-        let p = choose(&inv(), &m(7.0, Compute::Gpu, 8.0, NVME)).unwrap();   // 8 GB VRAM + 7 GB RAM: 27B still too slow
-        assert_eq!(p.family, Family::G4);
-    }
-    #[test] fn forcing_27b_q8_on_the_8gb_target_is_allowed_but_flagged() {
-        let p = plan_for(&inv(), "medgemma-27b-it-Q8_0.gguf", &m(7.0, Compute::Gpu, 8.0, NVME)).unwrap();
-        assert!(p.forced && p.placement.verdict == plan::Verdict::BatchOnly && p.n_gpu_layers > 0 && p.n_gpu_layers < 62, "{:?}", p.placement);
-    }
-    #[test] fn gpu_offload_lets_27b_q4_run_with_little_ram() {
-        // 10 GB RAM: 27B Q3_K_M cannot be resident on CPU, but a 12 GB GPU takes most of it
-        let cpu = choose(&inv(), &m(10.0, Compute::Cpu, 0.0, NVME)).unwrap();
-        let gpu = choose(&inv(), &m(10.0, Compute::Gpu, 12.0, NVME)).unwrap();
-        assert_eq!(cpu.family, Family::G4); assert_eq!(gpu.family, Family::G27);
-    }
-    #[test] fn full_offload_reports_999_layers() {
-        let p = choose(&inv(), &m(40.0, Compute::Gpu, 48.0, NVME)).unwrap(); assert_eq!(p.n_gpu_layers, 999);
-    }
-    #[test] fn missing_27b_mmproj_is_skipped() {
-        let mut i = inv(); i.files.retain(|x| !(x.is_mmproj && x.family == Some(Family::G27)));
-        assert_eq!(choose(&i, &m(40.0, Compute::Cpu, 0.0, NVME)).unwrap().family, Family::G4);
-    }
-    #[test] fn nothing_usable_is_an_error_not_a_silent_crawl() {
-        let only27 = Inventory { files: inv().files.into_iter().filter(|x| x.family == Some(Family::G27)).collect() };
-        assert!(matches!(choose(&only27, &m(7.0, Compute::Cpu, 0.0, USB)), Err(SelectError::TooSlow { .. })));
-    }
-    #[test] fn empty_folder() {
-        assert!(matches!(choose(&Inventory::default(), &m(8.0, Compute::Cpu, 0.0, NVME)), Err(SelectError::NoModels(_))));
+        assert!(find(&inv, Family::G4, Precision::Bit8).is_none()); assert!(find(&inv, Family::G27, Precision::Bit8).is_some(), "62 layers = 27B whatever the name claims");
     }
 }

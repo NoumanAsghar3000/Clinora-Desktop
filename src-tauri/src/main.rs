@@ -2,7 +2,8 @@
 //! Native shell. Owns: config, model-folder validation/re-link, lifecycle of the local llama.cpp server,
 //! the chat proxy (webview -> Rust -> loopback server), idle unloading ("memory modes") and PDF saving.
 //! All hardware/model decisions live in `mg-core` (shared with the installer helper `mg-probe`).
-use mg_core::{backend, config::Config, guard, hw, http};
+mod update;
+use mg_core::{backend, config::Config, guard, hw, http, requirements::*, select::{self, Compute, Family}, GIB};
 use serde::Serialize;
 use std::{
     path::PathBuf,
@@ -15,7 +16,8 @@ use tauri_plugin_dialog::DialogExt;
 
 #[derive(Clone, Serialize, Default)]
 struct Status {
-    /// need_model_folder | loading | ready | idle | error
+    /// need_model_folder | loading | ready | idle | blocked | error
+    /// "blocked" = the pick cannot be loaded here (memory requirement, CPU/GPU not available, variant missing): a RED WARNING, the window stays usable
     state: String,
     message: String,
     model_dir: String,
@@ -27,15 +29,20 @@ struct Status {
     ctx: u32,
     note: String,
     idle_minutes: u32,
-    // planner estimate for the loaded variant
-    tps_best: f64,
-    tps_worst: f64,
-    verdict: String,
-    streamed_gb: f64,
-    forced: bool,
     model_file: String,
-    /// a Vulkan-capable GPU (>= 2 GB VRAM) AND the GPU engine are present: the CPU/GPU switch in the header offers GPU
+    /// the user's current pick ("4b" | "27b", "8bit" | "16bit"); empty until the folder has been read
+    sel_model: String,
+    sel_quant: String,
+    /// installed RAM in GB (what the requirement table is compared with)
+    total_gb: u64,
+    cpu_available: bool,
     gpu_available: bool,
+    /// red warnings for the current pick (memory requirement, "CPU/GPU is not available in Current System")
+    warnings: Vec<String>,
+    /// the four choices with their requirement / presence, for the Model menu
+    options: Vec<backend::OptionInfo>,
+    platform: String,
+    version: String,
     /// increases with every status change; the UI ignores a status that is older than one it has already shown (events and
     /// get_status answers can arrive out of order, and a stale one must never overwrite a newer state)
     seq: u64,
@@ -50,11 +57,26 @@ struct AppState {
     chat_cancel: AtomicBool,
     busy: AtomicBool,
     last_active: Mutex<Instant>,
-    /// Hardware + bandwidth measured BEFORE the current model was loaded. The variant list reuses them: measured again with the model
-    /// resident, free RAM is lower by the model's own size and every estimate (and the "very slow" warning) would be wrong.
-    machine: Mutex<Option<(hw::Hardware, mg_core::plan::Bandwidth)>>,
+    /// Hardware as detected at the last (re)load, so a menu action is judged against the same numbers the menu showed.
+    machine: Mutex<Option<hw::Hardware>>,
     seq: AtomicU64,
 }
+
+/// Where `backend/cpu|vulkan/llama-server[.exe]` live. Windows (and a portable layout): next to the exe. Linux packages: the bundle's resource
+/// folder (/usr/lib/<app> for .deb/.rpm, inside the mounted image for an AppImage).
+fn engine_root(app: &AppHandle) -> PathBuf {
+    let ex = exe_dir();
+    if ex.join("backend").is_dir() { return ex; }
+    if let Ok(r) = app.path().resource_dir() { if r.join("backend").is_dir() { return r; } }
+    ex
+}
+/// Hardware, with the CI-only memory override (never set for users) so the requirement logic can be exercised on any runner.
+fn detect_hw() -> hw::Hardware {
+    let mut h = hw::detect();
+    if let Some(g) = std::env::var("MG_TEST_MEMORY_GB").ok().and_then(|v| v.parse::<u64>().ok()) { h.total_ram = g * GIB; h.free_ram = h.total_ram; }
+    h
+}
+fn platform() -> &'static str { if cfg!(windows) { "windows" } else { "linux" } }
 
 fn exe_dir() -> PathBuf { std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())).unwrap_or_default() }
 fn user_cfg(app: &AppHandle) -> PathBuf { app.path().app_data_dir().unwrap_or_else(|_| exe_dir()).join("config.json") }
@@ -98,6 +120,23 @@ fn publish(app: &AppHandle, mut s: Status) {
 
 fn touch(app: &AppHandle) { *app.state::<AppState>().last_active.lock().unwrap() = Instant::now(); }
 
+/// Everything the menu and the red warnings need, independent of whether the model can be loaded.
+fn base_status(cfg: &Config, hwd: &hw::Hardware, inv: Option<&select::Inventory>, root: &std::path::Path) -> Status {
+    let compute = Compute::parse(&cfg.compute);
+    let sel = inv.and_then(|i| backend::selected_choice(cfg, i)).or_else(|| match (Family::parse(&cfg.model), Precision::parse(&cfg.quant)) { (Some(f), Some(p)) => Some((f, p)), _ => None });
+    let cpu_ok = backend::processor_available(Compute::Cpu, hwd, root);
+    let gpu_ok = backend::processor_available(Compute::Gpu, hwd, root);
+    let mut warnings = vec![];
+    if (compute == Compute::Cpu && !cpu_ok) || (compute == Compute::Gpu && !gpu_ok) { warnings.push(backend::processor_warning(compute).to_string()); }
+    if inv.is_some() { if let Some((f, p)) = sel { if let Some(w) = memory_warning(f, p, hwd) { warnings.push(w); } } }
+    Status {
+        model_dir: cfg.model_dir.clone(), compute: cfg.compute.clone(), idle_minutes: cfg.idle_minutes,
+        sel_model: sel.map(|x| x.0.id().to_string()).unwrap_or_default(), sel_quant: sel.map(|x| x.1.id().to_string()).unwrap_or_default(),
+        total_gb: installed_gb(hwd), cpu_available: cpu_ok, gpu_available: gpu_ok, warnings, options: backend::options(inv, hwd),
+        platform: platform().into(), version: env!("CARGO_PKG_VERSION").into(), ..Default::default()
+    }
+}
+
 /// (Re)start the whole pipeline on a worker thread; the UI never blocks.
 fn bootstrap(app: AppHandle, announce: bool) {
     let st = app.state::<AppState>();
@@ -127,25 +166,25 @@ fn bootstrap(app: AppHandle, announce: bool) {
         // A newer bootstrap supersedes this one: it must not publish anything any more (stale errors / states would overwrite the new run).
         let cancelled = || cancel.load(Ordering::SeqCst);
         let cfg = load_cfg(&app);
-        let mut s = Status { model_dir: cfg.model_dir.clone(), compute: cfg.compute.clone(), idle_minutes: cfg.idle_minutes, ..Default::default() };
-        let hw = hw::detect();
-        s.gpu_available = hw.gpu_ok && backend::server_exe(&exe_dir(), mg_core::select::Compute::Gpu).is_file();
-        let bw = backend::probe_bandwidth(&cfg);
-        *app.state::<AppState>().machine.lock().unwrap() = Some((hw.clone(), bw));
-        let prepared = backend::prepare_with(&cfg, &hw, &exe_dir(), bw);
+        let root = engine_root(&app);
+        let hwd = detect_hw();
+        let inv = if cfg.model_dir.trim().is_empty() { None } else { select::scan(&cfg.model_path()).ok() };
+        let mut s = base_status(&cfg, &hwd, inv.as_ref(), &root);
+        *app.state::<AppState>().machine.lock().unwrap() = Some(hwd.clone());
+        let prepared = backend::prepare_with(&cfg, &hwd, &root);
         if cancelled() { return; }
         let (plan, compute, note) = match prepared {
             Ok(x) => x,
             Err(backend::Prep::NeedFolder(m)) => { s.state = "need_model_folder".into(); s.message = m; return publish(&app, s); }
+            Err(backend::Prep::Blocked(m)) => { s.state = "blocked".into(); s.message = m; return publish(&app, s); }
             Err(backend::Prep::Error(m)) => { s.state = "error".into(); s.message = m; return publish(&app, s); }
         };
         s.state = "loading".into();
         s.model = plan.model.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         s.quant = plan.quant.clone(); s.family = plan.family_label.clone(); s.multimodal = plan.multimodal;
-        s.tps_best = plan.placement.tps_best; s.tps_worst = plan.placement.tps_worst; s.verdict = plan.placement.verdict.label().into();
-        s.streamed_gb = plan.placement.streamed_bytes as f64 / (1u64 << 30) as f64; s.forced = plan.forced; s.model_file = s.model.clone();
+        s.model_file = s.model.clone();
         s.ctx = plan.ctx; s.note = if note.is_empty() { plan.note.clone() } else { note };
-        s.compute = if compute == mg_core::select::Compute::Gpu { "gpu".into() } else { "cpu".into() };
+        s.compute = if compute == Compute::Gpu { "gpu".into() } else { "cpu".into() };
         s.message = format!("Loading {} ({}). Weights are read lazily from disk - a large model can take a few minutes from a USB drive.", s.family, s.quant);
         publish(&app, s.clone());
 
@@ -154,7 +193,7 @@ fn bootstrap(app: AppHandle, announce: bool) {
             Err(e) => { s.state = "error".into(); s.message = format!("Could not create a secure session key ({e}). The model server was not started."); return publish(&app, s); }
         };
         let log = app.path().app_log_dir().unwrap_or_else(|_| exe_dir()).join("backend.log");
-        match backend::start_ready(&plan, compute, &exe_dir(), &log, &tok, &cancel, Duration::from_secs(30 * 60)) {
+        match backend::start_ready(&plan, compute, &root, &log, &tok, &cancel, Duration::from_secs(30 * 60)) {
             Ok(l) => {
                 {
                     let state = app.state::<AppState>();
@@ -208,8 +247,8 @@ fn pick_model_folder(app: AppHandle) -> Result<bool, String> {
         p.into_path().map_err(|e| e.to_string())?
     };
     let inv = mg_core::select::scan(&dir).map_err(|e| format!("Cannot read that folder: {e}"))?;
-    if !inv.files.iter().any(|f| !f.is_mmproj && f.family.is_some()) {
-        return Err("No usable MedGemma model files were found in that folder. The app looks at the content of every .gguf file (27B or 4B Gemma 3 weights, 8-bit or 16-bit, plus the matching mmproj), not at the file names.".into());
+    if select::variants(&inv).is_empty() {
+        return Err("No usable MedGemma model files were found in that folder. The app looks at the content of every .gguf file (27B or 4B Gemma 3 weights, 8-bit or 16-bit only, plus the matching mmproj), not at the file names.".into());
     }
     let mut cfg = load_cfg(&app);
     cfg.model_dir = dir.display().to_string();
@@ -221,55 +260,51 @@ fn pick_model_folder(app: AppHandle) -> Result<bool, String> {
 #[tauri::command(async)]
 fn retry(app: AppHandle) { bootstrap(app, true); }
 
-#[derive(Serialize)]
-struct VariantInfo { file: String, family: String, quant: String, size_gb: f64, multimodal: bool, tps_best: f64, tps_worst: f64, verdict: String, streamed_gb: f64, auto: bool, current: bool }
-
-/// Every installed variant with its estimated speed, for the header selector.
+/// Model menu: pick the model (4B / 27B) and the precision (8-bit / 16-bit). Refused (with the red warning text) when the computer does not
+/// meet the requirement table or the folder has no such file; nothing is replaced by another variant.
 #[tauri::command(async)]
-fn list_variants(app: AppHandle) -> Result<Vec<VariantInfo>, String> {
-    let cfg = load_cfg(&app);
-    let snapshot = app.state::<AppState>().machine.lock().unwrap().clone();
-    let (hwd, bw) = match snapshot {
-        Some(x) => x,
-        None => { let h = hw::detect(); let b = backend::probe_bandwidth(&cfg); (h, b) }
-    };
-    let (vs, auto) = backend::list_variants_with(&cfg, &hwd, &exe_dir(), bw)?;
-    let cur = app.state::<AppState>().inner.lock().unwrap().status.model_file.clone();
-    Ok(vs.into_iter().map(|p| {
-        let file = p.model.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        VariantInfo { auto: auto.as_deref() == Some(file.as_str()), current: file == cur, family: p.family_label.clone(), quant: p.quant.clone(),
-            size_gb: p.model_bytes as f64 / (1u64 << 30) as f64, multimodal: p.multimodal, tps_best: p.placement.tps_best, tps_worst: p.placement.tps_worst,
-            verdict: p.placement.verdict.label().into(), streamed_gb: p.placement.streamed_bytes as f64 / (1u64 << 30) as f64, file }
-    }).collect())
-}
-
-/// Force a variant by file name ("" = back to the automatic policy) and reload.
-#[tauri::command(async)]
-fn choose_variant(app: AppHandle, file: String) -> Result<(), String> {
-    let mut cfg = load_cfg(&app);
-    cfg.forced_model = file;
-    cfg.save(&user_cfg(&app)).map_err(|e| e.to_string())?;
+fn select_model(app: AppHandle, model: String, quant: String) -> Result<(), String> {
+    let (Some(f), Some(p)) = (Family::parse(&model), Precision::parse(&quant)) else { return Err("Unknown model or precision.".into()); };
+    let cfg0 = load_cfg(&app);
+    let hwd = app.state::<AppState>().machine.lock().unwrap().clone().unwrap_or_else(detect_hw);
+    if let Some(w) = memory_warning(f, p, &hwd) { return Err(w); }
+    let inv = select::scan(&cfg0.model_path()).map_err(|_| backend::MSG_NOT_FOUND.to_string())?;
+    if select::find(&inv, f, p).is_none() { return Err(format!("{} was not found in the model folder.", choice_label(f, p))); }
+    let mut cfg = cfg0; cfg.model = f.id().into(); cfg.quant = p.id().into();
+    cfg.save(&user_cfg(&app)).map_err(|e| format!("Could not save settings: {e}"))?;
     bootstrap(app, true);
     Ok(())
 }
 
-/// CPU / GPU switch in the header (the installer's choice is only the starting point). GPU needs a Vulkan-capable GPU with >= 2 GB VRAM
-/// and the GPU engine that the installer copies when the GPU option was selected; otherwise the request is refused with a clear reason.
+/// Model menu: switch CPU / GPU. Refused with the exact red message when that processor is not available (GPU also needs the GPU engine).
 #[tauri::command(async)]
 fn set_compute(app: AppHandle, compute: String) -> Result<(), String> {
     let want = compute.trim().to_ascii_lowercase();
     if want != "cpu" && want != "gpu" { return Err("Unknown processor choice.".into()); }
-    if want == "gpu" {
-        let h = hw::detect();
-        if !h.gpu_ok { return Err("GPU is not available: no Vulkan-capable graphics card with at least 2 GB of video memory was found on this computer.".into()); }
-        if !backend::server_exe(&exe_dir(), mg_core::select::Compute::Gpu).is_file() { return Err("GPU is not available: the GPU engine was not installed. Run the setup again and select GPU.".into()); }
-    }
+    let c = Compute::parse(&want);
+    let hwd = detect_hw();
+    if !backend::processor_available(c, &hwd, &engine_root(&app)) { return Err(backend::processor_warning(c).into()); }
     let mut cfg = load_cfg(&app);
     cfg.compute = want;
     cfg.save(&user_cfg(&app)).map_err(|e| format!("Could not save settings: {e}"))?;
     bootstrap(app, true);
     Ok(())
 }
+
+#[tauri::command]
+fn exit_app(app: AppHandle) { app.exit(0); }
+
+#[derive(Serialize)]
+struct AppInfo { name: String, version: String, platform: String, repo: String, check_updates: bool }
+#[tauri::command]
+fn app_info(app: AppHandle) -> AppInfo { AppInfo { name: "Clinora".into(), version: env!("CARGO_PKG_VERSION").into(), platform: platform().into(), repo: update::REPO.into(), check_updates: load_cfg(&app).check_updates } }
+
+/// Help > Check for Updates (and the automatic check at start-up). Blocking network call: runs on the async command pool.
+#[tauri::command(async)]
+fn check_for_updates() -> Result<update::UpdateInfo, String> { update::check(env!("CARGO_PKG_VERSION")) }
+
+#[tauri::command(async)]
+fn open_release_page(url: String) -> Result<(), String> { update::open_release_page(&url) }
 
 #[tauri::command(async)]
 fn set_memory_mode(app: AppHandle, minutes: u32) -> Result<(), String> {
@@ -293,8 +328,10 @@ fn chat_stream(app: AppHandle, body: String, on_event: Channel<String>) -> Resul
     let st = app.state::<AppState>();
     let (port, tok) = {
         let g = st.inner.lock().unwrap();
-        match &g.conn { Some(c) => { st.busy.store(true, Ordering::SeqCst); (c.port, c.token.clone()) }
-                        None => return Err("The model is not loaded yet.".into()) }
+        match &g.conn {
+            // one chat at a time: a second request (e.g. a double click) must not end the first one's "busy" state, which keeps the idle unloader away
+            Some(c) => { if st.busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() { return Err("The model is still answering the previous message.".into()); } (c.port, c.token.clone()) }
+            None => return Err("The model is not loaded yet.".into()) }
     };
     st.chat_cancel.store(false, Ordering::SeqCst);
     let r = http::post_sse(port, &tok, &body, &st.chat_cancel, |e| { let _ = on_event.send(e); });
@@ -372,6 +409,19 @@ fn create_main_window(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>
     Ok(())
 }
 
+/// Once per start (unless "check_updates": false in the settings): tell the page when a newer release exists. Silent on any failure.
+fn start_update_check(app: AppHandle) {
+    std::thread::spawn(move || {
+        if !load_cfg(&app).check_updates { return; }
+        std::thread::sleep(Duration::from_secs(8));   // never competes with the model load
+        match update::check(env!("CARGO_PKG_VERSION")) {
+            Ok(u) if u.available => { diag(&app, &format!("update available: {}", u.latest)); let _ = app.emit("update", u); }
+            Ok(_) => diag(&app, "update check: up to date"),
+            Err(e) => diag(&app, &format!("update check failed: {e}")),
+        }
+    });
+}
+
 fn main() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -384,8 +434,8 @@ fn main() {
             seq: AtomicU64::new(0),
         })
         .setup(|app| { create_main_window(app)?; diag(app.handle(), &format!("app started, version {}", env!("CARGO_PKG_VERSION")));
-            bootstrap(app.handle().clone(), false); start_idle_watcher(app.handle().clone()); Ok(()) })
-        .invoke_handler(tauri::generate_handler![get_status, pick_model_folder, retry, list_variants, choose_variant, set_compute, set_memory_mode, chat_stream, chat_cancel, save_report])
+            bootstrap(app.handle().clone(), false); start_idle_watcher(app.handle().clone()); start_update_check(app.handle().clone()); Ok(()) })
+        .invoke_handler(tauri::generate_handler![get_status, pick_model_folder, retry, select_model, set_compute, set_memory_mode, chat_stream, chat_cancel, save_report, exit_app, app_info, check_for_updates, open_release_page])
         .build(tauri::generate_context!())
         .expect("failed to build app");
 

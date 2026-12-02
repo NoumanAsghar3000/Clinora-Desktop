@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Clinora",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "identifier": "com.nouman.medgemma.offline",
   "build": {
     "frontendDist": "../dist",
@@ -12,11 +12,29 @@
   "app": {
     "withGlobalTauri": false,
     "windows": [
-      { "label": "main", "title": "Clinora", "width": 1100, "height": 780, "minWidth": 720, "minHeight": 520, "dragDropEnabled": false, "create": false }
+      {
+        "label": "main",
+        "title": "Clinora",
+        "width": 1100,
+        "height": 780,
+        "minWidth": 720,
+        "minHeight": 520,
+        "dragDropEnabled": false,
+        "create": false
+      }
     ],
     "security": {
       "csp": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; worker-src 'self' blob:; connect-src 'self' ipc: http://ipc.localhost; base-uri 'none'; form-action 'none'; object-src 'none'"
     }
   },
-  "bundle": { "active": false, "icon": ["icons/icon.ico"] }
+  "bundle": {
+    "active": false,
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.png",
+      "icons/icon.ico"
+    ]
+  }
 }

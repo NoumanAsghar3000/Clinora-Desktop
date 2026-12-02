@@ -3,8 +3,10 @@
 import { PDFDocument, StandardFonts, rgb, type PDFFont, type PDFPage } from "pdf-lib";
 
 export interface CaseInfo { patientName: string; patientId: string; ageSex: string; clinician: string; notes: string }
-export interface ReportFile { name: string; kind: string; thumb?: string }
-export interface ReportInput { caseInfo: CaseInfo; question: string; answer: string; files: ReportFile[]; model: string; when: Date }
+/** `images`: EVERY image of the attachment (a picture, a camera photo, or each scanned / rendered page of a PDF), as JPEG data URLs. */
+export interface ReportFile { name: string; kind: string; images?: string[] }
+/** mode "report": the chat answer is a structured radiology report (Findings / Impression / Recommendations). mode "plain": a normal direct answer, printed as the response. */
+export interface ReportInput { caseInfo: CaseInfo; question: string; answer: string; files: ReportFile[]; model: string; when: Date; mode?: "report" | "plain" }
 export interface Sections { summary: string; findings: string; impression: string; recommendations: string }
 
 const WORDS = "findings?|impressions?|conclusions?|assessment|diagnos[ie]s|recommendations?|plan|advice|clinical summary|summary";
@@ -141,32 +143,40 @@ export async function buildReportPdf(r: ReportInput): Promise<string> {
   }
   if (ci.notes.trim()) { y -= 2; text("Clinical notes: " + ci.notes, { size: 9.5 }); }
 
-  // ---- body
-  const s = parseSections(r.answer);
-  if (r.question.trim()) { heading("Clinical question"); text(r.question.trim()); }
-  if (s.summary) { heading("Summary"); markdownBlock(s.summary); }
-  heading("Findings"); markdownBlock(s.findings);
-  heading("Impression / Conclusion"); markdownBlock(s.impression);
-  heading("Recommendations"); markdownBlock(s.recommendations);
+  // ---- body: the ORIGINAL question is always printed
+  heading("Clinical question");
+  if (r.question.trim()) text(r.question.trim()); else text("(No written question: the attached material was sent on its own.)", { color: MUTED });
+  if ((r.mode ?? "report") === "report") {
+    const s = parseSections(r.answer);
+    if (s.summary) { heading("Summary"); markdownBlock(s.summary); }
+    heading("Findings"); markdownBlock(s.findings);
+    heading("Impression / Conclusion"); markdownBlock(s.impression);
+    heading("Recommendations"); markdownBlock(s.recommendations);
+  } else {
+    heading("Response"); markdownBlock(r.answer);
+  }
 
-  // ---- analysed files
+  // ---- analysed files, and EVERY image that was sent (pictures, camera photos, each page of a scanned PDF)
   heading("Analyzed files and images");
   if (!r.files.length) text("No files were attached (text-only consultation).", { color: MUTED });
-  r.files.forEach((f, i) => text(`${i + 1}. ${f.name}  (${f.kind})`, { size: 9.5 }));
-  const thumbs = r.files.filter((f) => f.thumb).slice(0, 8);
-  if (thumbs.length) {
-    y -= 6; const tw = (W - 3 * 10) / 4; let col = 0; let rowH = 0;
-    for (const f of thumbs) {
+  r.files.forEach((f, i) => text(`${i + 1}. ${f.name}  (${f.kind})${f.images?.length ? `  - ${f.images.length} image${f.images.length > 1 ? "s" : ""}` : ""}`, { size: 9.5 }));
+  const pics: { name: string; url: string }[] = r.files.flatMap((f) => (f.images ?? []).map((url, i, all) => ({ name: all.length > 1 ? `${f.name} (page ${i + 1})` : f.name, url })));
+  if (pics.length) {
+    y -= 6; const gap = 12, cols = 2, tw = (W - gap) / cols, maxH = 250; let col = 0; let rowH = 0;
+    for (let i = 0; i < pics.length; i++) {
+      const f = pics[i];
       try {
-        const img = await doc.embedJpg(dataUrlBytes(f.thumb!)); const sc = Math.min(tw / img.width, 120 / img.height);
-        const w = img.width * sc, h = img.height * sc; rowH = Math.max(rowH, h + 14);
-        if (col === 0) need(rowH + 4);
-        page.drawImage(img, { x: M + col * (tw + 10), y: y - h, width: w, height: h });
-        page.drawText(pdfSafe(f.name).slice(0, 26), { x: M + col * (tw + 10), y: y - h - 10, size: 7, font: reg, color: MUTED });
-        if (++col === 4) { col = 0; y -= rowH + 4; rowH = 0; }
+        const img = await doc.embedJpg(dataUrlBytes(f.url)); const sc = Math.min(tw / img.width, maxH / img.height, 1.6);
+        const w = img.width * sc, h = img.height * sc;
+        if (col === 0) { need(h + 16); rowH = 0; }
+        else if (y - h - 14 < M + 30) { col = 0; y -= rowH + 6; need(h + 16); rowH = 0; }      // a taller picture than the room left in this row: next line
+        rowH = Math.max(rowH, h + 14);
+        page.drawImage(img, { x: M + col * (tw + gap), y: y - h, width: w, height: h });
+        page.drawText(pdfSafe(f.name).slice(0, 52), { x: M + col * (tw + gap), y: y - h - 10, size: 7.5, font: reg, color: MUTED });
+        if (++col === cols) { col = 0; y -= rowH + 6; rowH = 0; }
       } catch { /* skip an image that cannot be embedded */ }
     }
-    if (col) y -= rowH + 4;
+    if (col) y -= rowH + 6;
   }
 
   // ---- disclaimer + footers on every page

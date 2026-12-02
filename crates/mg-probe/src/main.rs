@@ -1,9 +1,9 @@
 //! CLI used by the Inno Setup wizard. Writes simple KEY=VALUE lines to `--out`.
 //!   mg-probe hw   --out f
-//!   mg-probe plan --dir D --compute cpu|gpu --out f
+//!   mg-probe plan --dir D [--compute cpu|gpu] --out f   (which of the four choices - 4B/27B x 8-bit/16-bit - the folder offers, and whether this PC meets each memory requirement)
 //!   mg-probe doctor --dir D [--compute cpu|gpu]      human report + a machine-readable HEALTH block (HEALTH.verdict=OK|DEGRADED|BROKEN|EMPTY)
 //! (A GUI-subsystem build would avoid console flashes, but Inno runs it with SW_HIDE.)
-use mg_core::{bench, hw, plan, select, GIB, HEADROOM, MIN_TOTAL_RAM};
+use mg_core::{backend, hw, requirements::*, select, GIB, MIN_TOTAL_RAM};
 use std::{fmt::Write as _, path::Path};
 
 fn arg(a: &[String], k: &str) -> Option<String> {
@@ -46,53 +46,42 @@ fn main() {
                         if let Some(p) = &f.problem { let _ = writeln!(s, "         PROBLEM: {p}"); }
                         for w in &f.warnings { let _ = writeln!(s, "         warning: {w}"); }
                     }
-                    let probe_file = inv.files.iter().filter(|f| !f.is_mmproj).max_by_key(|f| f.size).map(|f| f.path.clone());
-                    let bw = bench::measure(probe_file.as_deref());
-                    let mc = select::Machine { budget: h.free_ram.saturating_sub(HEADROOM), compute, vram: h.vram, bw };
-                    let _ = writeln!(s, "\nMeasured: memory {:.1} GB/s, drive {:.0} MB/s (a cached file reads faster than the real drive). Usable RAM {} GB. Compute: {:?}", bw.ram_gbps, bw.disk_mbps, gb(mc.budget), compute);
-                    let vs = select::variants(&inv, &mc);
-                    let _ = writeln!(s, "\nUsable variants (estimated speed range = worst-case .. best-case tokens/s; minimum for automatic choice {}):", plan::MIN_TPS);
-                    if vs.is_empty() { let _ = writeln!(s, "  none - see the PROBLEM lines above. Expected layout: 27b\\medgemma-27b-it-Q8_0.gguf + 27b\\mmproj-F16.gguf, 4b\\medgemma-4b-it-Q8_0.gguf + 4b\\mmproj-F16.gguf"); }
-                    for p in &vs {
-                        let pl = p.placement;
-                        let _ = writeln!(s, "  {:<13} {:<8} {:>5} GB  {:>6.2} .. {:<6.2} tok/s  {:<22} GPU {} GB / RAM {} GB / re-read from drive {} GB per token{}", p.family_label, p.quant, gb(p.model_bytes), pl.tps_worst, pl.tps_best,
-                            pl.verdict.label(), gb(pl.gpu_bytes), gb(pl.ram_bytes), gb(pl.streamed_bytes), if p.multimodal { "" } else { "  [TEXT ONLY: no vision file]" });
+                    let vs = select::variants(&inv);
+                    let _ = writeln!(s, "\nSelectable variants (you choose one in the app's Model menu; nothing is chosen automatically). Memory = INSTALLED RAM, minimum per variant: 4B 8-bit 12 GB, 4B 16-bit 24 GB, 27B 8-bit 64 GB, 27B 16-bit 96 GB.");
+                    if vs.is_empty() { let _ = writeln!(s, "  none - see the PROBLEM lines above. {}\n  Expected layout: 27b\\medgemma-27b-it-Q8_0.gguf + 27b\\mmproj-F16.gguf, 4b\\medgemma-4b-it-Q8_0.gguf + 4b\\mmproj-F16.gguf (8-bit or 16-bit files only)", select::explain_empty(&inv)); }
+                    for o in backend::options(Some(&inv), &h) {
+                        let _ = writeln!(s, "  {:<20} needs {:>3} GB  {:<28} {}", o.label, o.required_gb, if o.memory_ok { "memory OK on this PC" } else { "NOT ENOUGH MEMORY on this PC" },
+                            if o.installed { format!("file: {}{}", o.file, if o.multimodal { "" } else { "  [TEXT ONLY: no vision file]" }) } else { "not in this folder".into() });
                     }
-                    match select::choose(&inv, &mc) {
-                        Ok(p) => { let _ = writeln!(s, "\nAutomatic choice: {} {}  ({})", p.family_label, p.quant, p.model.display()); }
-                        Err(e) => { let _ = writeln!(s, "\nAutomatic choice: NONE - {e}"); }
-                    }
+                    let _ = writeln!(s, "\nProcessor ({:?}): {}", compute, if compute == select::Compute::Gpu && !h.gpu_ok { GPU_UNAVAILABLE } else { "hardware OK (the engine files are checked by the app)" });
                 }
             }
         }
         Some("plan") => {
             let dir = arg(&a, "--dir").unwrap_or_default();
-            let compute = select::Compute::parse(&arg(&a, "--compute").unwrap_or_default());
-            let budget = h.free_ram.saturating_sub(HEADROOM);
-            let _ = writeln!(s, "budget_gb={}", gb(budget));
-            let inv = select::scan(Path::new(&dir));
-            let probe_file = inv.as_ref().ok().and_then(|i| i.files.iter().filter(|f| !f.is_mmproj).max_by_key(|f| f.size).map(|f| f.path.clone()));
-            let bw = bench::measure(probe_file.as_deref());
-            let _ = writeln!(s, "ram_gbps={:.1}\ndisk_mbps={:.0}", bw.ram_gbps, bw.disk_mbps);
-            let mc = select::Machine { budget, compute, vram: h.vram, bw };
-            match inv.map_err(|e| select::SelectError::NoModels(format!("Cannot read folder: {e}"))).and_then(|inv| select::choose(&inv, &mc)) {
-                Ok(p) => {
-                    let pl = p.placement;
-                    let speed = if pl.tps_best - pl.tps_worst < 0.05 { format!("~{:.1} tokens/s", pl.tps_best) } else { format!("~{:.1} to {:.1} tokens/s", pl.tps_worst, pl.tps_best) };
-                    let _ = writeln!(s, "status=ok\nfamily={}\nquant={}\nmodel={}\nmmproj={}\nneeds_gb={}\nmultimodal={}\nnote={}",
-                        p.family_label, p.quant,
-                        p.model.file_name().unwrap().to_string_lossy(),
-                        p.mmproj.as_ref().map(|m| m.file_name().unwrap().to_string_lossy().to_string()).unwrap_or_default(),
-                        gb(p.required), p.multimodal as u8, p.note);
-                    let _ = writeln!(s, "speed={speed}\nverdict={}\ngpu_gb={}\nram_gb={}\nstreamed_gb={}",
-                        pl.verdict.label(), gb(pl.gpu_bytes), gb(pl.ram_bytes), gb(pl.streamed_bytes));
-                    let _ = writeln!(s, "min_tps={}", plan::MIN_TPS);
-                    // sizes in MiB: the installer checks free disk space BEFORE it copies a multi-GB model into the install folder
-                    let mib = |b: u64| b / (1024 * 1024);
-                    let _ = writeln!(s, "model_mb={}\nmmproj_mb={}", mib(p.model_bytes), mib(if p.mmproj.is_some() { p.mmproj_bytes } else { 0 }));
-                    let _ = writeln!(s, "model_path={}\nmmproj_path={}", p.model.display(), p.mmproj.map(|m| m.display().to_string()).unwrap_or_default());
+            match select::scan(Path::new(&dir)) {
+                Err(e) => { let _ = writeln!(s, "status=error\nmessage=Cannot read folder: {e}"); }
+                Ok(inv) => {
+                    let vs = select::variants(&inv);
+                    if vs.is_empty() { let _ = writeln!(s, "status=error\nmessage={}", select::explain_empty(&inv).replace(['\r', '\n'], " ")); }
+                    else {
+                        let opts = backend::options(Some(&inv), &h);
+                        let _ = writeln!(s, "status=ok\nvariants={}\ninstalled_gb={}", vs.len(), installed_gb(&h));
+                        let usable = opts.iter().filter(|o| o.installed && o.memory_ok).count();
+                        let _ = writeln!(s, "usable={usable}");
+                        for (i, o) in opts.iter().enumerate() {
+                            let state = if !o.installed { "not in this folder".to_string() } else if o.memory_ok { format!("found - memory OK ({} GB needed)", o.required_gb) }
+                                else { format!("found - NOT ENOUGH MEMORY: needs {} GB, this PC has {} GB", o.required_gb, installed_gb(&h)) };
+                            let _ = writeln!(s, "line.{i}={}: {}{}", o.label, state, if o.installed && !o.multimodal { " (text only: no vision file)" } else { "" });
+                        }
+                        // every file the installer's optional "copy into the install folder" must copy (all found variants, each with its projector)
+                        let mut files: Vec<(std::path::PathBuf, u64)> = vec![];
+                        for p in &vs { for (path, size) in [(Some(&p.model), p.model_bytes), (p.mmproj.as_ref(), p.mmproj_bytes)] { if let Some(path) = path { if !files.iter().any(|(x, _)| x == path) { files.push((path.clone(), size)); } } } }
+                        let _ = writeln!(s, "copy_count={}\ncopy_mb={}", files.len(), files.iter().map(|f| f.1 / (1024 * 1024)).sum::<u64>());
+                        for (i, (p, _)) in files.iter().enumerate() { let _ = writeln!(s, "copy.{i}={}", p.display()); }
+                        let _ = writeln!(s, "note={}", vs.iter().map(|p| p.note.clone()).filter(|n| !n.is_empty()).collect::<Vec<_>>().join(" ").replace(['\r', '\n'], " "));
+                    }
                 }
-                Err(e) => { let _ = writeln!(s, "status=error\nmessage={e}"); }
             }
         }
         _ => { eprintln!("usage: mg-probe hw|plan [--dir D] [--compute cpu|gpu] --out FILE"); std::process::exit(2); }

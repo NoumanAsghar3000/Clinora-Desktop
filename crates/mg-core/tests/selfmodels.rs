@@ -2,13 +2,11 @@
 //! 8-bit preference, GPU planning through the real `prepare_with`, and refusal of files that are not Gemma 3.
 //! The GGUF files are synthetic HEADERS written here (the app only ever reads the metadata section), so every rule is
 //! exercised with exactly the numbers a real 27B / 4B file carries: 62 layers / 5376 wide and 34 layers / 2560 wide.
-use mg_core::{plan::Bandwidth, select::*, GIB};
-// only the Linux-only GPU-planning module (sparse multi-GB files) below uses these: importing them unconditionally is an "unused import" warning on Windows
+use mg_core::{requirements::Precision, select::*, GIB};
+// only the Linux-only module (sparse multi-GB files) below uses these: importing them unconditionally is an "unused import" warning on Windows
 #[cfg(unix)]
-use mg_core::{backend::prepare_with, config::Config, hw::Hardware};
+use mg_core::{backend::{prepare_with, Prep}, config::Config, hw::Hardware, requirements::{CPU_UNAVAILABLE, GPU_UNAVAILABLE}};
 use std::{fs, path::{Path, PathBuf}};
-
-const NVME: Bandwidth = Bandwidth { ram_gbps: 40.0, disk_mbps: 3000.0 };
 
 #[derive(Clone, Copy)]
 enum Kind { Model { layers: u32, width: u32, ftype: u32 }, Projector { dim: u32 } }
@@ -78,10 +76,7 @@ fn folder(name: &str, items: &[Item]) -> (PathBuf, Inventory) {
     (d, inv)
 }
 
-fn machine(budget_gb: f64, compute: Compute, vram_gb: f64) -> Machine {
-    Machine { budget: (budget_gb * GIB as f64) as u64, compute, vram: (vram_gb * GIB as f64) as u64, bw: NVME }
-}
-fn cpu(budget_gb: f64) -> Machine { machine(budget_gb, Compute::Cpu, 0.0) }
+fn pick(inv: &Inventory, f: Family, p: Precision) -> Option<Plan> { find(inv, f, p) }
 fn file_name(p: &Plan) -> String { p.model.file_name().unwrap().to_string_lossy().to_string() }
 
 #[test]
@@ -99,48 +94,33 @@ fn all_six_files_are_recognised_by_content_in_a_flat_folder_with_meaningless_nam
 }
 
 #[test]
-fn both_present_27b_8bit_wins_when_it_fits_and_4b_takes_over_when_it_does_not() {
+fn all_four_explicit_choices_resolve_to_their_own_file_and_projector() {
     let (_, inv) = folder("both", &[A8, A16, AV, B8, B16, BV]);
-    // plenty of RAM: 27B, and the 8-bit file even though the (larger) 16-bit file would also fit
-    let p = choose(&inv, &cpu(120.0)).unwrap();
-    assert_eq!((p.family, p.quant.as_str(), file_name(&p).as_str()), (Family::G27, "Q8_0", "alpha-final.gguf"));
-    assert!(p.multimodal && p.mmproj.as_ref().unwrap().ends_with("alpha-vision.gguf"), "27B must use ITS OWN projector");
-    // 40 GB usable: 27B 8-bit still resident
-    assert_eq!(choose(&inv, &cpu(40.0)).unwrap().family, Family::G27);
-    // 12 GB usable: 27B would be re-read from the drive for every token -> automatic fallback to 4B 8-bit
-    let q = choose(&inv, &cpu(12.0)).unwrap();
-    assert_eq!((q.family, q.quant.as_str(), file_name(&q).as_str()), (Family::G4, "Q8_0", "beta-final.gguf"));
-    assert!(q.multimodal && q.mmproj.as_ref().unwrap().ends_with("beta-vision.gguf"), "4B must use ITS OWN projector");
+    for (fam, prec, file, mm) in [(Family::G27, Precision::Bit8, "alpha-final.gguf", "alpha-vision.gguf"), (Family::G27, Precision::Bit16, "alpha-full-precision.gguf", "alpha-vision.gguf"),
+                                  (Family::G4, Precision::Bit8, "beta-final.gguf", "beta-vision.gguf"), (Family::G4, Precision::Bit16, "beta-full.gguf", "beta-vision.gguf")] {
+        let p = pick(&inv, fam, prec).unwrap_or_else(|| panic!("{fam:?} {prec:?}"));
+        assert_eq!(p.model.file_name().unwrap().to_string_lossy(), file); assert!(p.multimodal && p.mmproj.as_ref().unwrap().ends_with(mm), "{fam:?} must use ITS OWN projector");
+    }
+    assert_eq!(variants(&inv).len(), 4);
 }
 
 #[test]
 fn each_model_works_completely_on_its_own() {
-    // only the 27B files exist
     let (_, only27) = folder("only27", &[A8, A16, AV]);
-    let p = choose(&only27, &cpu(40.0)).unwrap(); assert_eq!((p.family, p.quant.as_str()), (Family::G27, "Q8_0"));
-    // only the 4B files exist
+    assert!(pick(&only27, Family::G27, Precision::Bit8).is_some() && pick(&only27, Family::G27, Precision::Bit16).is_some() && pick(&only27, Family::G4, Precision::Bit8).is_none());
     let (_, only4) = folder("only4", &[B8, B16, BV]);
-    let p = choose(&only4, &cpu(12.0)).unwrap(); assert_eq!((p.family, p.quant.as_str()), (Family::G4, "Q8_0"));
-    // the 4B model does not need the 27B files and vice versa: removing one family's projector only removes that family
+    assert!(pick(&only4, Family::G4, Precision::Bit8).is_some() && pick(&only4, Family::G27, Precision::Bit8).is_none());
     let (_, no27v) = folder("no27v", &[A8, B8, BV]);
-    assert_eq!(choose(&no27v, &cpu(120.0)).unwrap().family, Family::G4);
+    assert!(pick(&no27v, Family::G27, Precision::Bit8).is_none() && pick(&no27v, Family::G4, Precision::Bit8).is_some(), "no 27B projector only removes 27B");
     let (_, no4v) = folder("no4v", &[A8, AV, B8]);
-    assert_eq!(choose(&no4v, &cpu(120.0)).unwrap().family, Family::G27);
+    assert!(pick(&no4v, Family::G27, Precision::Bit8).is_some() && !pick(&no4v, Family::G4, Precision::Bit8).unwrap().multimodal, "4B without projector runs text-only");
 }
 
 #[test]
-fn sixteen_bit_is_used_when_it_is_the_only_precision_and_stays_selectable_otherwise() {
+fn eight_and_sixteen_bit_are_independent_choices_whatever_the_file_names() {
     let (_, a16) = folder("a16", &[A16, AV]);
-    let p = choose(&a16, &cpu(60.0)).unwrap(); assert_eq!((p.family, p.quant.as_str()), (Family::G27, "F16"));
-    // 50 GB usable: 51 GB of 16-bit weights cannot stay resident -> too slow, and there is no 4B to fall back to: a precise error
-    assert!(matches!(choose(&a16, &cpu(50.0)), Err(SelectError::TooSlow { .. })));
-    let (_, b16) = folder("b16", &[B16, BV]);
-    let p = choose(&b16, &cpu(12.0)).unwrap(); assert_eq!((p.family, p.quant.as_str()), (Family::G4, "F16"));
-    // with both precisions installed the user can still pick 16-bit by hand, and it is not flagged slow on a big machine
-    let (_, all) = folder("all", &[A8, A16, AV, B8, B16, BV]);
-    let f = plan_for(&all, "alpha-full-precision.gguf", &cpu(120.0)).unwrap();
-    assert_eq!((f.family, f.quant.as_str(), f.forced), (Family::G27, "F16", false));
-    assert_eq!(variants(&all, &cpu(120.0)).len(), 4);
+    assert!(pick(&a16, Family::G27, Precision::Bit8).is_none()); assert_eq!(pick(&a16, Family::G27, Precision::Bit16).unwrap().quant, "F16");
+    assert_eq!(default_choice(&a16), Some((Family::G27, Precision::Bit16)), "the default is the first variant PRESENT, not one computed from RAM");
 }
 
 #[test]
@@ -157,11 +137,11 @@ fn content_beats_misleading_names_and_precision_labels() {
         f.size = ((if n.contains("mmproj") { 0.9 } else if n.contains("4b-it-Q8") { 27.2 } else { 7.8 }) * GIB as f64) as u64;
     }
     assert!(inv.files.iter().all(|f| f.problem.is_none()), "{:?}", inv.files.iter().map(|f| (&f.path, &f.problem)).collect::<Vec<_>>());
-    let big = choose(&inv, &cpu(120.0)).unwrap();
+    let big = pick(&inv, Family::G27, Precision::Bit8).unwrap();
     assert_eq!(big.family, Family::G27, "62 layers / 5376 wide is the 27B whatever the file is called");
     assert!(big.model.ends_with("medgemma-4b-it-Q8_0.gguf") && big.mmproj.as_ref().unwrap().ends_with("mmproj-medgemma-4b-it-F16.gguf"));
     assert!(big.note.contains("content"), "the user is told the name was wrong: {}", big.note);
-    let small = choose(&inv, &cpu(12.0)).unwrap();
+    let small = pick(&inv, Family::G4, Precision::Bit16).unwrap();
     assert_eq!((small.family, small.quant.as_str()), (Family::G4, "F16"), "header file type F16 beats the 'Q4_K_M' in the name");
     assert!(small.model.ends_with("medgemma-27b-it-Q4_K_M.gguf"));
 }
@@ -170,13 +150,13 @@ fn content_beats_misleading_names_and_precision_labels() {
 fn files_that_are_not_gemma3_are_refused_precisely() {
     let d = tmp("foreign");
     write_gguf(&d.join("mystery.gguf"), &[("general.architecture", V::S("llama")), ("llama.block_count", V::U(62)), ("llama.embedding_length", V::U(5376)), ("general.file_type", V::U(7))]);
-    let e = choose(&scan(&d).unwrap(), &cpu(120.0)).unwrap_err().to_string();
+    let e = explain_empty(&scan(&d).unwrap());
     assert!(e.contains("cannot be used") && e.contains("not a Gemma 3"), "{e}");
     // a projector of another family is not accepted as a MedGemma projector
     let d2 = tmp("qwen");
     write_item(&d2, A8.0, A8.1);
     write_gguf(&d2.join("qwen-vision.gguf"), &[("general.architecture", V::S("clip")), ("clip.projector_type", V::S("qwen2vl")), ("clip.vision.projection_dim", V::U(3584))]);
-    let e = choose(&scan(&d2).unwrap(), &cpu(120.0)).unwrap_err().to_string();
+    let e = explain_empty(&scan(&d2).unwrap());
     assert!(e.contains("qwen2vl"), "{e}");
 }
 
@@ -236,11 +216,11 @@ fn a_file_name_with_the_word_text_does_not_hide_your_own_multimodal_fine_tune() 
     };
     // own fine-tune: metadata name has no "text" -> used
     let own = build("txt_own", "medgemma-mammo-ft");
-    let p = choose(&own, &cpu(120.0)).unwrap();
+    let p = pick(&own, Family::G27, Precision::Bit8).unwrap();
     assert_eq!(p.family, Family::G27); assert!(p.note.contains("'text'"), "{}", p.note);
     // the real text-only release names itself "text" in its metadata -> still excluded, with a precise message
     let text_only = build("txt_real", "medgemma-27b-text-it");
-    let e = choose(&text_only, &cpu(120.0)).unwrap_err().to_string();
+    let e = explain_empty(&text_only);
     assert!(e.contains("text-only") && e.contains("rename"), "{e}");
 }
 
@@ -255,12 +235,12 @@ fn an_incomplete_copy_is_refused_precisely_and_the_complete_file_is_accepted() {
     let inv = scan(&d).unwrap();
     let f = inv.files.iter().find(|f| f.path.ends_with("beta-full.gguf")).unwrap();
     assert!(f.problem.as_deref().unwrap_or("").contains("INCOMPLETE"), "{:?}", f.problem);
-    let e = choose(&inv, &cpu(60.0)).unwrap_err().to_string();
+    let e = explain_empty(&inv);
     assert!(e.contains("cannot be used") && e.contains("INCOMPLETE") && e.contains("copy it again"), "{e}");
     fs::OpenOptions::new().write(true).open(d.join("beta-full.gguf")).unwrap().set_len(40 << 20).unwrap();   // now the data is there
     let ok = scan(&d).unwrap();
     assert!(ok.files.iter().all(|f| f.problem.is_none()), "{:?}", ok.files.iter().map(|f| &f.problem).collect::<Vec<_>>());
-    assert_eq!(choose(&ok, &cpu(60.0)).unwrap().family, Family::G4);
+    assert_eq!(pick(&ok, Family::G4, Precision::Bit16).unwrap().family, Family::G4);
 }
 
 fn raw_header(version: u32, tensors: u64, kvs: u64, body: &[u8]) -> Vec<u8> {
@@ -338,45 +318,23 @@ fn every_truncation_and_thousands_of_mutations_are_survived() {
     assert!(outcome.0 > 0 && outcome.1 > 0, "expected both accepted and rejected inputs, got {outcome:?}");
 }
 
-/// All 63 non-empty subsets of the six files x several memory budgets: the invariants of "27B and 4B are independent, each uses its own
-/// projector, 8-bit before 16-bit, nothing is chosen that cannot work" hold everywhere, and the folder's file ORDER never changes the choice.
+/// All 63 non-empty subsets of the six files: for every explicit choice, `find` returns a file only when ITS OWN files are present and
+/// valid (27B also needs its own projector), 4B and 27B never borrow from each other, and the folder's file ORDER never changes the result.
 #[test]
 fn every_combination_of_the_six_files_obeys_the_selection_invariants() {
     let all = [A8, A16, AV, B8, B16, BV];
     for mask in 1u32..64 {
-        let items: Vec<Item> = all.iter().enumerate().filter(|(i, _)| mask & (1 << i) != 0).map(|(_, it)| *it).collect();
-        let mut reversed = items.clone(); reversed.reverse();
-        let (_, inv) = folder(&format!("combo{mask}"), &items);
-        let (_, inv_rev) = folder(&format!("combor{mask}"), &reversed);
-        let has = |n: &str| items.iter().any(|(x, _, _)| *x == n);
-        for budget in [6.0, 12.0, 30.0, 60.0, 120.0] {
-            let a = choose(&inv, &cpu(budget));
-            let b = choose(&inv_rev, &cpu(budget));
-            assert_eq!(a.as_ref().map(file_name).ok(), b.as_ref().map(file_name).ok(), "order changed the choice: mask {mask} budget {budget}");
-            let Ok(p) = a else {
-                // an error is only acceptable when no variant can work at this budget
-                let usable_27 = (has("alpha-final.gguf") || has("alpha-full-precision.gguf")) && has("alpha-vision.gguf");
-                let usable_4 = has("beta-final.gguf") || has("beta-full.gguf");
-                assert!(!(usable_4 && budget >= 12.0), "a 4B model fits {budget} GB but nothing was chosen: mask {mask}");
-                assert!(!(usable_27 && budget >= 120.0), "27B fits {budget} GB but nothing was chosen: mask {mask}");
-                continue;
-            };
-            let name = file_name(&p);
-            match p.family {
-                Family::G27 => {
-                    assert!(name.starts_with("alpha-") && !name.contains("vision"), "{name}");
-                    assert!(p.multimodal && p.mmproj.as_ref().unwrap().ends_with("alpha-vision.gguf"), "27B must run with ITS projector (mask {mask})");
-                    if has("alpha-final.gguf") { assert_eq!(name, "alpha-final.gguf", "8-bit comes before 16-bit (mask {mask} budget {budget})"); }
-                }
-                Family::G4 => {
-                    assert!(name.starts_with("beta-") && !name.contains("vision"), "{name}");
-                    if has("beta-vision.gguf") { assert!(p.mmproj.as_ref().unwrap().ends_with("beta-vision.gguf"), "4B must run with ITS projector (mask {mask})"); } else { assert!(!p.multimodal); }
-                    if has("beta-final.gguf") { assert_eq!(name, "beta-final.gguf", "8-bit comes before 16-bit (mask {mask} budget {budget})"); }
-                    // 4B is only chosen when 27B is absent, unusable (no projector) or does not fit
-                    if budget >= 120.0 { assert!(!(has("alpha-vision.gguf") && (has("alpha-final.gguf") || has("alpha-full-precision.gguf"))), "27B should have won at {budget} GB (mask {mask})"); }
-                }
-            }
-            if budget >= 120.0 && has("alpha-vision.gguf") && has("alpha-final.gguf") { assert_eq!((p.family, name.as_str()), (Family::G27, "alpha-final.gguf"), "mask {mask}"); }
+        let items: Vec<Item> = all.iter().enumerate().filter(|(i, _)| mask & (1 << i) != 0).map(|(_, x)| *x).collect();
+        let rev: Vec<Item> = items.iter().rev().copied().collect();
+        let (_, inv) = folder(&format!("comb{mask}"), &items); let (_, inv_rev) = folder(&format!("combr{mask}"), &rev);
+        let has = |n: &str| items.iter().any(|(x, ..)| *x == n);
+        for (fam, prec, file, vision) in [(Family::G27, Precision::Bit8, "alpha-final.gguf", "alpha-vision.gguf"), (Family::G27, Precision::Bit16, "alpha-full-precision.gguf", "alpha-vision.gguf"),
+                                           (Family::G4, Precision::Bit8, "beta-final.gguf", "beta-vision.gguf"), (Family::G4, Precision::Bit16, "beta-full.gguf", "beta-vision.gguf")] {
+            let a = pick(&inv, fam, prec); let b = pick(&inv_rev, fam, prec);
+            assert_eq!(a.as_ref().map(file_name), b.as_ref().map(file_name), "order changed the result: mask {mask} {fam:?} {prec:?}");
+            let expect = has(file) && (fam == Family::G4 || has(vision));
+            assert_eq!(a.is_some(), expect, "mask {mask} {fam:?} {prec:?}");
+            if let Some(p) = a { assert_eq!(file_name(&p), file); if has(vision) { assert!(p.mmproj.as_ref().unwrap().ends_with(vision), "own projector, mask {mask}"); } else { assert!(!p.multimodal); } }
         }
     }
 }
@@ -432,11 +390,11 @@ fn the_health_report_names_incomplete_wrong_and_unreadable_files() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// GPU planning through the REAL prepare_with (the function the app calls). Needs real multi-GB file sizes, which are only
-// cheap as sparse files, so these run on the Linux job (NTFS would reserve the space).
+// The REAL prepare_with (the function the app calls): explicit pick, memory requirement table, CPU / GPU availability.
+// Needs real multi-GB file sizes, which are only cheap as sparse files, so these run on the Linux job.
 // ---------------------------------------------------------------------------------------------------------------------
 #[cfg(unix)]
-mod gpu {
+mod prepare {
     use super::*;
 
     fn real_sizes(name: &str, items: &[Item]) -> PathBuf {
@@ -447,61 +405,70 @@ mod gpu {
         }
         d
     }
-    fn engines(with_gpu: bool) -> PathBuf {
-        let e = tmp(if with_gpu { "eng_gpu" } else { "eng_cpu" });
-        for sub in if with_gpu { vec!["cpu", "vulkan"] } else { vec!["cpu"] } {
+    fn engines(cpu: bool, gpu: bool) -> PathBuf {
+        let e = tmp(&format!("eng_{cpu}_{gpu}"));
+        for (sub, on) in [("cpu", cpu), ("vulkan", gpu)] {
+            if !on { continue; }
             fs::create_dir_all(e.join("backend").join(sub)).unwrap();
             fs::write(e.join("backend").join(sub).join("llama-server"), b"stub").unwrap();
         }
         e
     }
-    fn hw(free_gb: u64, vram_gb: u64, gpu_ok: bool) -> Hardware {
-        Hardware { total_ram: 64 * GIB, free_ram: free_gb * GIB, gpu_ok, gpu_name: "Test GPU".into(), vram: vram_gb * GIB, vulkan_loader: gpu_ok }
+    fn hw(total_gb: u64, vram_gb: u64, gpu_ok: bool) -> Hardware {
+        Hardware { total_ram: total_gb * GIB, free_ram: 2 * GIB, gpu_ok, gpu_name: "Test GPU".into(), vram: vram_gb * GIB, vulkan_loader: gpu_ok }
     }
-    fn cfg(dir: &Path, compute: &str) -> Config { Config { compute: compute.into(), model_dir: dir.display().to_string(), ..Default::default() } }
+    fn cfg(dir: &Path, compute: &str, model: &str, quant: &str) -> Config { Config { compute: compute.into(), model_dir: dir.display().to_string(), model: model.into(), quant: quant.into(), ..Default::default() } }
+    fn blocked(r: Result<(Plan, Compute, String), Prep>) -> String { match r { Err(Prep::Blocked(m)) => m, Err(e) => panic!("expected Blocked, got {e:?}"), Ok(_) => panic!("expected Blocked, it loaded") } }
 
     #[test]
-    fn a_24gb_gpu_runs_27b_8bit_with_partial_offload_and_48gb_offloads_everything() {
-        let d = real_sizes("gpu24", &[A8, A16, AV, B8, BV]);
-        let (plan, compute, note) = prepare_with(&cfg(&d, "gpu"), &hw(40, 24, true), &engines(true), NVME).unwrap();
-        assert_eq!(compute, Compute::Gpu); assert!(note.is_empty(), "{note}");
-        assert_eq!((plan.family, plan.quant.as_str()), (Family::G27, "Q8_0"));
-        assert!(plan.n_gpu_layers > 0 && plan.n_gpu_layers < 62, "partial offload expected, got {}", plan.n_gpu_layers);
-        let (full, _, _) = prepare_with(&cfg(&d, "gpu"), &hw(40, 48, true), &engines(true), NVME).unwrap();
-        assert_eq!((full.family, full.n_gpu_layers), (Family::G27, 999));
+    fn free_ram_plays_no_role_only_installed_ram_and_the_table_do() {
+        let d = real_sizes("table", &[A8, A16, AV, B8, B16, BV]); let e = engines(true, false);
+        // almost nothing is FREE (2 GB) but 64 GB are installed: 27B 8-bit is allowed
+        let (p, c, _) = prepare_with(&cfg(&d, "cpu", "27b", "8bit"), &hw(64, 0, false), &e).unwrap();
+        assert_eq!((p.family, p.precision, c), (Family::G27, Precision::Bit8, Compute::Cpu));
+        for (gb, model, quant, ok) in [(63, "27b", "8bit", false), (64, "27b", "8bit", true), (95, "27b", "16bit", false), (96, "27b", "16bit", true),
+                                       (11, "4b", "8bit", false), (12, "4b", "8bit", true), (23, "4b", "16bit", false), (24, "4b", "16bit", true)] {
+            let r = prepare_with(&cfg(&d, "cpu", model, quant), &hw(gb, 0, false), &e);
+            if ok { assert!(r.is_ok(), "{gb} GB {model} {quant}: {:?}", r.err()); } else { let m = blocked(r); assert!(m.contains("needs at least") && m.contains(&format!("{gb} GB")), "{m}"); }
+        }
     }
-
     #[test]
-    fn cpu_choice_never_offloads_even_when_a_gpu_exists() {
-        let d = real_sizes("cpuchoice", &[A8, AV, B8, BV]);
-        let (plan, compute, _) = prepare_with(&cfg(&d, "cpu"), &hw(40, 24, true), &engines(true), NVME).unwrap();
-        assert_eq!((compute, plan.n_gpu_layers), (Compute::Cpu, 0));
-        assert_eq!(plan.family, Family::G27);
+    fn a_pick_that_fails_the_requirement_is_refused_never_replaced_by_a_smaller_model() {
+        let d = real_sizes("norepl", &[A8, AV, B8, BV]); let e = engines(true, false);
+        let m = blocked(prepare_with(&cfg(&d, "cpu", "27b", "8bit"), &hw(32, 0, false), &e));
+        assert!(m.contains("MedGemma 27B 8-bit") && m.contains("64 GB"), "{m}");
     }
-
     #[test]
-    fn requesting_gpu_without_a_usable_gpu_or_engine_falls_back_to_cpu_with_a_clear_note() {
-        let d = real_sizes("nogpu", &[A8, AV, B8, BV]);
-        let (p, c, note) = prepare_with(&cfg(&d, "gpu"), &hw(40, 0, false), &engines(true), NVME).unwrap();
-        assert_eq!((c, p.n_gpu_layers), (Compute::Cpu, 0)); assert!(note.contains("GPU not available"), "{note}");
-        let (p, c, note) = prepare_with(&cfg(&d, "gpu"), &hw(40, 24, true), &engines(false), NVME).unwrap();
-        assert_eq!((c, p.n_gpu_layers), (Compute::Cpu, 0)); assert!(note.contains("GPU engine not installed"), "{note}");
+    fn nothing_chosen_yet_uses_the_first_present_variant_whatever_the_ram() {
+        let d = real_sizes("dflt", &[A8, AV, B8, BV]); let e = engines(true, false);
+        let (p, _, _) = prepare_with(&cfg(&d, "cpu", "", ""), &hw(128, 0, false), &e).unwrap();
+        assert_eq!((p.family, p.precision), (Family::G4, Precision::Bit8), "same answer on a 128 GB machine as on a 16 GB one");
     }
-
     #[test]
-    fn a_small_gpu_with_little_ram_falls_back_to_4b_and_still_offloads_part_of_it() {
-        let d = real_sizes("smallgpu", &[A8, A16, AV, B8, B16, BV]);
-        let (plan, compute, _) = prepare_with(&cfg(&d, "gpu"), &hw(8, 6, true), &engines(true), NVME).unwrap();
-        assert_eq!(compute, Compute::Gpu);
-        assert_eq!((plan.family, plan.quant.as_str()), (Family::G4, "Q8_0"));
-        assert!(plan.n_gpu_layers > 0 && plan.n_gpu_layers < 999, "{}", plan.n_gpu_layers);
+    fn a_missing_variant_is_a_warning_naming_it_not_a_silent_switch() {
+        let d = real_sizes("missing", &[B8, BV]); let e = engines(true, false);
+        let m = blocked(prepare_with(&cfg(&d, "cpu", "27b", "16bit"), &hw(128, 0, false), &e));
+        assert!(m.contains("MedGemma 27B 16-bit") && m.contains("not found"), "{m}");
     }
-
     #[test]
-    fn sixteen_bit_27b_alone_runs_on_a_24gb_gpu() {
-        let d = real_sizes("gpu16", &[A16, AV]);
-        let (plan, _, _) = prepare_with(&cfg(&d, "gpu"), &hw(40, 24, true), &engines(true), NVME).unwrap();
-        assert_eq!((plan.family, plan.quant.as_str()), (Family::G27, "F16"));
-        assert!(plan.n_gpu_layers > 0 && plan.n_gpu_layers < 62);
+    fn processor_availability_gives_the_exact_red_messages_and_never_falls_back() {
+        let d = real_sizes("proc", &[B8, BV]);
+        assert_eq!(blocked(prepare_with(&cfg(&d, "gpu", "4b", "8bit"), &hw(32, 0, false), &engines(true, false))), GPU_UNAVAILABLE);          // no GPU
+        assert_eq!(blocked(prepare_with(&cfg(&d, "gpu", "4b", "8bit"), &hw(32, 24, true), &engines(true, false))), GPU_UNAVAILABLE);          // GPU but no GPU engine
+        assert_eq!(blocked(prepare_with(&cfg(&d, "gpu", "4b", "8bit"), &hw(32, 1, false), &engines(true, true))), GPU_UNAVAILABLE);           // GPU too small
+        assert_eq!(blocked(prepare_with(&cfg(&d, "cpu", "4b", "8bit"), &hw(32, 24, true), &engines(false, true))), CPU_UNAVAILABLE);          // CPU engine missing
+        let (_, c, _) = prepare_with(&cfg(&d, "gpu", "4b", "8bit"), &hw(32, 24, true), &engines(true, true)).unwrap(); assert_eq!(c, Compute::Gpu);
+        assert_eq!(GPU_UNAVAILABLE, "GPU is not available in Current System"); assert_eq!(CPU_UNAVAILABLE, "CPU is not available in Current System");
+    }
+    #[test]
+    fn options_report_requirement_and_presence_for_the_menu() {
+        let d = real_sizes("opts", &[A8, AV, B8, BV]);
+        let inv = scan(&d).unwrap();
+        let o = mg_core::backend::options(Some(&inv), &hw(16, 0, false));
+        let get = |m: &str, q: &str| o.iter().find(|x| x.model == m && x.quant == q).unwrap();
+        assert_eq!(o.len(), 4);
+        assert!(get("4b", "8bit").memory_ok && get("4b", "8bit").installed);
+        assert!(!get("4b", "16bit").memory_ok && !get("4b", "16bit").installed);
+        assert!(!get("27b", "8bit").memory_ok && get("27b", "8bit").installed && get("27b", "8bit").required_gb == 64);
     }
 }

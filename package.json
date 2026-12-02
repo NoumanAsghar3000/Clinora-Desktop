@@ -1,7 +1,7 @@
 {
   "name": "medgemma-offline",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.1.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -10,7 +10,9 @@
     "test": "tsx --test src/*.test.ts"
   },
   "dependencies": {
+    "@jsquash/avif": "^2.1.1",
     "@tauri-apps/api": "^2.1.1",
+    "libheif-js": "^1.23.5",
     "mammoth": "^1.8.0",
     "pdf-lib": "^1.17.1",
     "pdfjs-dist": "4.10.38",

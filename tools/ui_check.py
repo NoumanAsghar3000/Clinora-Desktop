@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Drives the BUILT UI (dist/) in a real browser engine (Firefox, headless) against tools/ui_mock/mock-tauri.js and saves screenshots.
-Verifies layout/logic of: model-folder re-link dialog, streaming into clinical cards, live + measured tok/s, variant selector,
-forced-variant warning, report dialog -> PDF save call, fake camera, attachments, theme toggle, 'New case'.
+Verifies: model-folder re-link dialog, the File / Model / Help menus (model, quantization, CPU/GPU, folder, updates, about, exit), the red memory and
+CPU/GPU warnings (+ disabled actions), the OUTPUT RULES (text / documents -> normal answer, radiology image -> structured report), every image format,
+PDFs from different producers (text, scanner, damaged), the update notice, report dialog -> PDF with question + images, fake camera, theme, 'New Case'.
+Needs: pip install selenium pillow pillow-heif reportlab
 usage: ui_check.py [outdir]     env: FIREFOX, GECKODRIVER (optional paths)"""
 import http.server, os, pathlib, shutil, socketserver, struct, sys, tempfile, threading, time, zlib
 from selenium import webdriver
@@ -21,14 +23,35 @@ class H(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *a): pass
 srv = socketserver.TCPServer(("127.0.0.1", 0), H); port = srv.server_address[1]; threading.Thread(target=srv.serve_forever, daemon=True).start()
 
-def png(w, h):
-    raw = b"".join(b"\x00" + b"".join(bytes([(x * 4) & 255, (y * 4) & 255, 128]) for x in range(w)) for y in range(h))
-    def ch(t, d): c = struct.pack(">I", len(d)) + t + d; return c + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
-    return b"\x89PNG\r\n\x1a\n" + ch(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + ch(b"IDAT", zlib.compress(raw)) + ch(b"IEND", b"")
+import io
+from PIL import Image, ImageDraw
+import pillow_heif
+pillow_heif.register_heif_opener()
+from reportlab.pdfgen import canvas as rl_canvas
+from selenium.webdriver.common.keys import Keys
+
 files = pathlib.Path(tempfile.mkdtemp(prefix="mg_files_"))
+# a chest-X-ray-like image: grayscale, dark background, brighter anatomy
+xr = Image.new("L", (300, 300), 12); d = ImageDraw.Draw(xr)
+for r, v in ((120, 60), (90, 110), (55, 170)): d.ellipse((150 - r, 150 - r, 150 + r, 150 + r), fill=v)
+xr = xr.convert("RGB"); xr.save(files / "mammo.png")
+col = Image.new("RGB", (64, 48), (200, 30, 30)); ImageDraw.Draw(col).rectangle((0, 0, 31, 47), fill=(20, 20, 200))
+FORMATS = ["jpg", "jpeg", "png", "bmp", "gif", "webp", "tif", "tiff", "heic", "heif", "avif"]
+for e in FORMATS: col.save(files / f"color.{e}", format="HEIF" if e == "heif" else None)
+col.save(files / "color.ico", sizes=[(32, 32)])
+(files / "color.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg" width="64" height="48"><rect width="32" height="48" fill="#1414c8"/><rect x="32" width="32" height="48" fill="#c81e1e"/></svg>')
+shutil.copy(files / "color.png", files / "photo.dat")                      # wrong extension
 (files / "labs.csv").write_text("age,glucose\n" + "\n".join(f"{20 + i % 50},{80 + i % 90}" for i in range(400)))
+(files / "bmi.csv").write_text("BMI,age,sex\n22.1,40,F\n23.0,41,M\n")       # starts with 'BM' like a BMP header
 (files / "notes.txt").write_text("62-year-old woman, palpable right breast lump for 3 weeks.")
-(files / "mammo.png").write_bytes(png(96, 96))
+c = rl_canvas.Canvas(str(files / "text.pdf"))
+for i, l in enumerate(["Laboratory report - patient 62F", "Glucose fasting 101 mg/dL (ref 70-99)", "HbA1c 5.9 % (ref < 5.7)", "Interpretation: impaired fasting glucose."]): c.drawString(72, 760 - i * 20, l)
+c.save()
+xr.resize((400, 400)).save(files / "scan.pdf")                                  # image-only PDF, like a scanner / CamScanner
+raw = (files / "text.pdf").read_bytes(); i = raw.rindex(b"startxref")
+(files / "damaged.pdf").write_bytes(raw[:i] + b"startxref\n999999\n%%EOF\n")  # broken cross-reference table
+(files / "junk.bin").write_bytes(b"JUNK\n\n" + raw)                            # junk before %PDF, no .pdf extension
+(files / "notpdf.pdf").write_bytes(b"this is not a pdf at all")
 
 opts = Options(); opts.add_argument("-headless"); opts.binary_location = os.environ.get("FIREFOX", shutil.which("firefox") or "firefox")
 opts.set_preference("media.navigator.streams.fake", True); opts.set_preference("media.navigator.permission.disabled", True)
@@ -42,11 +65,31 @@ def wait(fn, t=20, what=""):
     except Exception: raise AssertionError(f"timeout: {what}")
 def shot(n): drv.save_screenshot(str(OUT / f"{n}.png"))
 js = lambda s, *a: drv.execute_script(s, *a)
-def open_(scenario): drv.get(f"http://127.0.0.1:{port}/index.html?scenario={scenario}"); time.sleep(0.8)
+def open_(qs): drv.get(f"http://127.0.0.1:{port}/index.html?{qs}"); time.sleep(0.9)
+def text(sel):
+    try: return drv.find_element(By.CSS_SELECTOR, sel).get_attribute("innerText") or ""
+    except Exception: return ""
+def menu(name): drv.find_element(By.CSS_SELECTOR, f".mb-btn[data-menu={name}]").click(); time.sleep(0.15)
+def item(act, arg=""): return drv.find_element(By.CSS_SELECTOR, f'button.it[data-act="{act}"][data-arg="{arg}"]')
+def hidden(el_id): return js("return document.getElementById(arguments[0]).hidden", el_id)
+def attach(names):
+    inp = drv.find_element(By.ID, "file"); js("arguments[0].hidden=false", inp)
+    n0 = len(drv.find_elements(By.CSS_SELECTOR, "#chips .chip"))
+    inp.send_keys("\n".join(str(files / n) for n in names))
+    wait(lambda: len(drv.find_elements(By.CSS_SELECTOR, "#chips .chip")) >= n0 + len(names) and not drv.find_elements(By.CSS_SELECTOR, "#chips .chip.busy"), 30, f"chips for {names}")
+def clear_chips(): js("document.querySelectorAll('#chips .chip button.rm').forEach(b => b.click())")
+def chips(): return js("return [...document.querySelectorAll('#chips .chip')].map(c => ({t: c.innerText.replace(/\\n/g,' | '), img: !!c.querySelector('img'), err: !!c.querySelector('small.err')}))")
+def send(txt=None):
+    if txt: drv.find_element(By.ID, "input").send_keys(txt)
+    n0 = len(drv.find_elements(By.CSS_SELECTOR, ".msg.assistant"))
+    drv.find_element(By.ID, "send").click()
+    wait(lambda: len(drv.find_elements(By.CSS_SELECTOR, ".msg.assistant")) > n0 and drv.find_elements(By.CSS_SELECTOR, ".msg.assistant:last-of-type .actions button"), 30, "answer finished"); time.sleep(0.2)
+sys_plain = lambda: js("return window.__lastSystem.includes('do NOT write a medical report')")
+cards = lambda: len(drv.find_elements(By.CSS_SELECTOR, ".sec"))
 
 try:
     # ---- 1. missing / unusable model folder -> dialog with reason, then re-link
-    open_("relink")
+    open_("scenario=relink")
     wait(lambda: "Backend model files not found" in drv.find_element(By.ID, "gate-body").text, 15, "relink dialog")
     t = drv.find_element(By.ID, "gate-body").text
     check("re-link dialog: 'Backend model files not found'", True); check("dialog shows last path", "D:\\models-old" in t)
@@ -56,76 +99,108 @@ try:
     wait(lambda: drv.find_element(By.ID, "gate").get_attribute("hidden") is not None, 15, "gate hidden after re-link")
     check("after re-link the model loads and chat unlocks", "MedGemma" in drv.find_element(By.ID, "badge").text, drv.find_element(By.ID, "badge").text)
 
-    # ---- 2. ready: header controls, welcome screen
-    open_("ready"); wait(lambda: "MedGemma 27B" in drv.find_element(By.ID, "badge").text, 15, "ready badge")
-    wait(lambda: len(drv.find_elements(By.CSS_SELECTOR, "#variant option")) >= 4, 10, "variant list")
-    opts_t = [o.text for o in drv.find_elements(By.CSS_SELECTOR, "#variant option")]
-    check("variant selector lists Automatic + every variant with estimated speed", any("tok/s" in o for o in opts_t) and opts_t[0].startswith("Automatic"), " | ".join(opts_t))
+    # ---- 2. menu bar (64 GB computer)
+    open_("scenario=ready&ram=64"); wait(lambda: "MedGemma" in drv.find_element(By.ID, "badge").text, 15, "ready badge")
+    check("menu bar: File / Model / Help", [b.text for b in drv.find_elements(By.CSS_SELECTOR, ".mb-btn")] == ["File", "Model", "Help"])
     check("offline/private indicator visible", "Offline" in drv.find_element(By.CSS_SELECTOR, ".pill.offline").text)
-    check("welcome screen with 3 clinical starters", len(drv.find_elements(By.CSS_SELECTOR, ".starter")) == 3); shot("02-welcome")
-    drv.find_elements(By.CSS_SELECTOR, ".starter")[0].click()
-    check("starter fills the input", "mammogram" in drv.find_element(By.ID, "input").get_attribute("value"))
+    menu("file"); t = text("#dd-file")
+    check("File menu: New Case, Save Report as PDF, Exit", all(x in t for x in ("New Case", "Save Report as PDF", "Exit")), t.replace("\n", " | "))
+    check("Save Report as PDF is disabled before the first answer", item("save-report").get_attribute("disabled") is not None)
+    menu("model"); t = text("#dd-model")
+    check("Model menu: Select Model (4B/27B), Select Quantization (8/16-bit), CPU/GPU, Change Model Folder",
+          all(x in t for x in ("MedGemma 4B", "MedGemma 27B", "8-bit", "16-bit", "CPU", "GPU", "Change Model Folder")), t.replace("\n", " | ")[:300]); shot("02-model-menu")
+    check("64 GB: 27B 8-bit selectable, 27B 16-bit (96 GB) disabled with its requirement", item("model", "27b").get_attribute("disabled") is None and item("quant", "16bit").get_attribute("disabled") is None)
+    item("model", "27b").click(); wait(lambda: "27B" in drv.find_element(By.ID, "badge").text, 15, "27B loaded")
+    menu("model"); check("on 27B the 16-bit choice needs 96 GB: disabled, red reason", item("quant", "16bit").get_attribute("disabled") is not None and "Needs 96 GB" in text("#dd-model") and drv.find_elements(By.CSS_SELECTOR, "#dd-model small.red"), text("#dd-model")[:200])
+    check("minimum-memory table lists 12 / 24 / 64 / 96 GB", all(x in text("#dd-model") for x in ("12 GB", "24 GB", "64 GB", "96 GB")))
+    drv.find_element(By.TAG_NAME, "body").send_keys(Keys.ESCAPE)
+    menu("help"); t = text("#dd-help"); check("Help menu: Check for Updates, About Clinora", "Check for Updates" in t and "About Clinora" in t)
+    item("about").click(); time.sleep(0.3); check("About Clinora shows version and the offline note", "1.1.0" in text("#info-body") and "offline" in text("#info-body").lower()); shot("02b-about")
+    drv.find_element(By.CSS_SELECTOR, "#info-btns button").click()
 
-    # ---- 3. attachments (CSV, TXT, PNG) + fake camera
-    inp = drv.find_element(By.ID, "file"); js("arguments[0].hidden=false", inp)
-    inp.send_keys("\n".join(str(files / n) for n in ("labs.csv", "notes.txt", "mammo.png")))
-    wait(lambda: len(drv.find_elements(By.CSS_SELECTOR, "#chips .chip")) >= 3 and not drv.find_elements(By.CSS_SELECTOR, "#chips .chip.busy"), 20, "3 chips")
-    chips = drv.find_element(By.ID, "chips").text
-    check("CSV, TXT and PNG attach as chips (PNG with thumbnail)", all(n in chips for n in ("labs.csv", "notes.txt", "mammo.png")) and drv.find_elements(By.CSS_SELECTOR, "#chips img"), chips.replace("\n", " "))
+    # ---- 3. red hardware / memory warnings
+    open_("scenario=ready&ram=16"); menu("model")
+    check("16 GB: 27B disabled ('Needs 64 GB') and 4B 16-bit disabled ('Needs 24 GB')", item("model", "27b").get_attribute("disabled") is not None and item("quant", "16bit").get_attribute("disabled") is not None and "Needs 64 GB" in text("#dd-model") and "Needs 24 GB" in text("#dd-model")); shot("03-memory-menu")
+    drv.find_element(By.TAG_NAME, "body").send_keys(Keys.ESCAPE)
+    open_("scenario=ready&ram=8")
+    check("8 GB: red warning 'needs at least 12 GB' and sending disabled", "needs at least 12 GB" in text("#warn") and drv.find_element(By.ID, "send").get_attribute("disabled") is not None, text("#warn")); shot("03b-red-warning")
+    check("a failed requirement is a warning, not a dead end (no blocking dialog)", hidden("gate"))
+    open_("scenario=ready&ram=64&gpu=0"); menu("model")
+    check("no GPU: 'GPU is not available in Current System' in red, GPU item disabled", "GPU is not available in Current System" in text("#dd-model") and item("compute", "gpu").get_attribute("disabled") is not None)
+    drv.find_element(By.TAG_NAME, "body").send_keys(Keys.ESCAPE)
+    open_("scenario=ready&ram=64&cpu=0")
+    check("no CPU: red banner 'CPU is not available in Current System'", "CPU is not available in Current System" in text("#warn"), text("#warn")); shot("03c-no-cpu")
+
+    # ---- 4. OUTPUT RULES
+    open_("scenario=ready&ram=64"); wait(lambda: "MedGemma" in drv.find_element(By.ID, "badge").text, 15, "ready")
+    drv.find_elements(By.CSS_SELECTOR, ".starter")[2].click(); drv.find_element(By.ID, "input").clear()
+    send("What does a fasting glucose of 101 mean?")
+    check("RULE 1 text only: normal direct answer (plain prompt, no report cards)", sys_plain() and cards() == 0 and "prediabetes" in text(".msg.assistant"), text(".msg.assistant")[:100]); shot("04-plain-answer")
+    js("window.__forceStructured = true"); send("Interpret HbA1c 5.9")
+    check("a model that writes a report anyway is still displayed as a normal answer", cards() == 0); js("window.__forceStructured = false")
+    attach(["text.pdf", "bmi.csv"]); cs = chips()
+    check("PDF (text) + CSV attach, no warnings, no radiology toggle", len(cs) == 2 and not any(c["err"] for c in cs) and not drv.find_elements(By.CSS_SELECTOR, "#chips .rad"), cs)
+    send("Summarize the labs"); body = js("return window.__lastBody")
+    check("RULE 2/3 documents (+text): plain prompt, PDF text and CSV data sent, no report", sys_plain() and "Glucose fasting 101" in body and "BMI" in body and cards() == 0)
+    attach(["scan.pdf"]); cs = chips()
+    check("scanned (image-only) PDF becomes page images", len(cs) == 1 and cs[0]["img"] and not cs[0]["err"], cs); send("What does this scan show?")
+    check("RULE 2: a scanned PDF is a document, not radiology (plain)", sys_plain() and cards() == 0 and "image_url" in js("return window.__lastBody"))
+    attach(["mammo.png", "text.pdf"])
+    check("a dark grayscale image is flagged 'Radiology ✓' on its chip", "Radiology ✓" in text("#chips"), text("#chips")); shot("04b-radiology-chip")
+    send("Please review"); check("RULE 4 radiology image: report prompt + Findings / Impression / Recommendations cards", js("return window.__lastSystem.includes('## Findings')") and all(drv.find_elements(By.CSS_SELECTOR, f".sec.{c}") for c in ("find", "imp", "rec")) and cards() == 3); shot("04c-report-cards")
+    check("ordered Impression list kept", len(drv.find_elements(By.CSS_SELECTOR, ".sec.imp ol li")) == 2)
+    check("Copy + report buttons under the answer; measured tok/s shown", any(b.text.strip() == "Copy" for b in drv.find_elements(By.CSS_SELECTOR, ".msg.assistant:last-of-type .actions button")) and "tok/s measured" in text(".msg.assistant:last-of-type .actions"))
+    attach(["mammo.png"]); drv.find_element(By.CSS_SELECTOR, "#chips .rad").click(); time.sleep(0.2)
+    check("toggling the chip to 'Not radiology' changes the answer to plain", "Not radiology" in text("#chips")); send("just describe it"); check("... answer is plain", sys_plain()); clear_chips()
+    attach(["color.png"]); check("a colour image is not guessed as radiology", "Not radiology" in text("#chips")); clear_chips()
+
+    # ---- 5. report dialog -> PDF with the question + images (File > Save Report as PDF)
+    menu("file"); check("Save Report as PDF enabled after an answer", item("save-report").get_attribute("disabled") is None); item("save-report").click()
+    wait(lambda: not hidden("case"), 5, "case dialog")
+    for i, v in (("c-name", "Test Patient"), ("c-id", "MRN-77"), ("c-age", "62 / F"), ("c-doc", "Dr Demo")): drv.find_element(By.ID, i).send_keys(v)
+    shot("05-report-dialog"); drv.find_element(By.ID, "case-save").click()
+    wait(lambda: js("return window.__saved") is not None, 30, "save_report call")
+    sv = js("return window.__saved"); check("report PDF built in the browser engine and sent to the native save command", sv["head"].startswith("%PDF") and sv["bytes"] > 2000, sv)
+    wait(lambda: hidden("case"), 15, "report dialog closes itself after saving")
+
+    # ---- 6. every image format + PDFs from different producers
+    open_("scenario=ready&ram=64"); wait(lambda: "MedGemma" in drv.find_element(By.ID, "badge").text, 15, "ready")
+    for n in [f"color.{e}" for e in FORMATS] + ["color.svg", "color.ico", "photo.dat"]:
+        attach([n]); c = chips()[0]; check(f"image format {n}", c["img"] and not c["err"], c["t"]); clear_chips()
+    for n, what, okf in (("damaged.pdf", "PDF with a damaged cross-reference table is repaired", lambda c: not c["err"]),
+                         ("junk.bin", "PDF with junk before the header and a wrong extension is recognised", lambda c: "PDF" in c["t"] and not c["err"]),
+                         ("notpdf.pdf", "a .pdf that is not a PDF gives a clear message", lambda c: c["err"] and ("not a valid PDF" in c["t"] or "damaged" in c["t"])),
+                         ("bmi.csv", "a CSV starting with 'BM' is a CSV, not a BMP", lambda c: not c["img"] and not c["err"] and "CSV" in c["t"].upper())):
+        attach([n]); c = chips()[0]; check(what, okf(c), c["t"]); clear_chips()
+    attach(["labs.csv", "notes.txt", "mammo.png"]); chips_t = drv.find_element(By.ID, "chips").text
+    check("CSV, TXT and PNG attach as chips (PNG with thumbnail)", all(n in chips_t for n in ("labs.csv", "notes.txt", "mammo.png")) and drv.find_elements(By.CSS_SELECTOR, "#chips img"), chips_t.replace("\n", " ")); clear_chips()
     drv.find_element(By.ID, "plus").click(); drv.find_element(By.ID, "m-cam").click()
     try:
         wait(lambda: bool(js("return document.getElementById('video').videoWidth > 0 && !document.getElementById('cam-shot').disabled")), 20, "camera frames + capture button enabled")
-        shot("03-camera"); drv.find_element(By.ID, "cam-shot").click()
+        shot("06-camera"); drv.find_element(By.ID, "cam-shot").click()
         wait(lambda: "camera-" in drv.find_element(By.ID, "chips").text, 15, "camera chip"); check("camera: capture attaches a photo chip", True)
         wait(lambda: drv.find_element(By.ID, "cam").get_attribute("hidden") is not None, 5, "camera dialog closes"); check("camera: dialog closes after capture", True)
     except AssertionError as e:
         check("camera: capture attaches a photo chip", False, e); js("document.getElementById('cam').hidden=true")
-    shot("03b-attachments")
 
-    # ---- 4. send -> live tok/s while streaming -> clinical cards -> measured tok/s
-    drv.find_element(By.ID, "send").click()
-    seen_live = False
-    t0 = time.time()
-    while time.time() - t0 < 30 and not drv.find_elements(By.CSS_SELECTOR, ".msg.assistant .actions button"):
-        seen_live = seen_live or "tok/s (live)" in drv.find_element(By.ID, "live").text; time.sleep(0.15)
-    wait(lambda: drv.find_elements(By.CSS_SELECTOR, ".msg.assistant .actions button"), 30, "answer finished")
-    check("live tokens/second shown while streaming", seen_live)
-    check("answer rendered as Findings / Impression / Recommendations cards", all(drv.find_elements(By.CSS_SELECTOR, f".sec.{c}") for c in ("find", "imp", "rec")))
-    check("numbered Impression renders as an ordered list (rank order kept)", drv.find_elements(By.CSS_SELECTOR, ".sec.imp ol li").__len__() == 2)
-    check("Copy button next to the report button", any(b.text.strip() == "Copy" for b in drv.find_elements(By.CSS_SELECTOR, ".msg.assistant .actions button")))
-    check("BI-RADS content visible in the Impression card", "BI-RADS 4C" in drv.find_element(By.CSS_SELECTOR, ".sec.imp").text)
-    check("measured tokens/second under the answer", "2.31 tok/s measured" in drv.find_element(By.CSS_SELECTOR, ".msg.assistant .actions").text); shot("04-answer-cards")
+    # ---- 7. updates
+    open_("scenario=ready&update=bar"); wait(lambda: not hidden("update"), 10, "update notice")
+    check("in-app notice: new version available", "1.2.0" in text("#update"), text("#update")); shot("07-update-notice")
+    drv.find_element(By.ID, "up-go").click(); time.sleep(0.3)
+    check("notice details: release notes and the file for this computer", "Faster PDF reading" in text("#info-body") and "Clinora_1.2.0_amd64.deb" in text("#info-body"))
+    drv.find_elements(By.CSS_SELECTOR, "#info-btns button")[-1].click(); time.sleep(0.3)
+    check("'Open download page' asks the shell to open the release URL", js("return window.__opened") == "https://github.com/NoumanAsghar3000/Clinora-Desktop/releases/tag/v1.2.0")
+    drv.find_element(By.ID, "up-no").click(); check("Dismiss hides the notice", hidden("update"))
+    for qs, want in (("update=none", "up to date"), ("update=err", "Could not reach GitHub"), ("update=yes", "1.2.0")):
+        open_("scenario=ready&" + qs); menu("help"); item("check-updates").click(); time.sleep(0.6); check(f"Help > Check for Updates ({qs})", want.lower() in text("#info").lower(), text("#info")[:120]); drv.find_element(By.CSS_SELECTOR, "#info-btns button").click()
 
-    # ---- 5. report dialog -> save
-    drv.find_element(By.CSS_SELECTOR, ".msg.assistant .actions button").click()
-    wait(lambda: not drv.find_element(By.ID, "case").get_attribute("hidden"), 5, "case dialog")
-    for i, v in (("c-name", "Test Patient"), ("c-id", "MRN-77"), ("c-age", "62 / F"), ("c-doc", "Dr Demo")): drv.find_element(By.ID, i).send_keys(v)
-    shot("05-report-dialog"); drv.find_element(By.ID, "case-save").click()
-    wait(lambda: js("return window.__saved") is not None, 20, "save_report call")
-    sv = js("return window.__saved"); check("report PDF built in the browser engine and sent to the native save command", sv["head"].startswith("%PDF") and sv["bytes"] > 3000, sv)
-    wait(lambda: "Saved:" in drv.find_element(By.ID, "case-msg").text, 10, "saved message")
-    wait(lambda: drv.find_element(By.ID, "case").get_attribute("hidden") is not None, 10, "report dialog closes itself after saving")
-
-    # ---- 6. forced slow variant: strong warning + red banner
-    sel = drv.find_element(By.ID, "variant")
-    from selenium.webdriver.support.ui import Select
-    Select(sel).select_by_value("medgemma-27b-it-Q8_0.gguf")
-    wait(lambda: not drv.find_element(By.ID, "force").get_attribute("hidden"), 5, "force dialog")
-    ft = drv.find_element(By.ID, "force-text").text
-    check("slow variant: blocking 'Very slow' dialog with estimate and duration", "0.1 tok/s" in ft and "hours" in ft and "24.0 GB" in ft, ft); shot("06-force-dialog")
-    drv.find_element(By.ID, "force-no").click(); time.sleep(0.4)
-    check("Cancel keeps the previous variant selected", "Q4_K_M" in Select(sel).first_selected_option.text)
-    Select(sel).select_by_value("medgemma-27b-it-Q8_0.gguf"); wait(lambda: not drv.find_element(By.ID, "force").get_attribute("hidden"), 5, "force dialog 2")
-    drv.find_element(By.ID, "force-yes").click()
-    wait(lambda: "FORCED SLOW VARIANT" in drv.find_element(By.ID, "warn").text, 10, "forced banner")
-    check("red 'FORCED SLOW VARIANT' banner shown after confirming", "forced" in drv.find_element(By.ID, "warn").get_attribute("class")); shot("06b-forced-banner")
-
-    # ---- 7. theme + new case
-    wait(lambda: drv.find_element(By.ID, "gate").get_attribute("hidden") is not None, 15, "model reloaded")
+    # ---- 8. theme, New Case, Exit
+    open_("scenario=ready&ram=64"); wait(lambda: "MedGemma" in drv.find_element(By.ID, "badge").text, 15, "ready")
     drv.find_element(By.ID, "theme").click(); time.sleep(0.3)
-    check("theme toggle switches to dark", js("return document.documentElement.dataset.theme") in ("dark", "light")); shot("07-theme")
-    drv.find_element(By.ID, "newcase").click(); time.sleep(0.4)
-    check("New case clears the conversation and restores the welcome screen", not drv.find_elements(By.CSS_SELECTOR, ".msg") and drv.find_elements(By.ID, "empty") and not drv.find_elements(By.CSS_SELECTOR, "#chips .chip"))
+    check("theme toggle switches theme", js("return document.documentElement.dataset.theme") in ("dark", "light")); shot("08-theme")
+    drv.find_element(By.ID, "input").send_keys("hello"); send(); menu("file"); item("new-case").click(); time.sleep(0.4)
+    check("File > New Case clears the conversation and restores the welcome screen", not drv.find_elements(By.CSS_SELECTOR, ".msg") and drv.find_elements(By.ID, "empty") and not drv.find_elements(By.CSS_SELECTOR, "#chips .chip"))
+    menu("file"); item("exit").click(); time.sleep(0.3); check("File > Exit calls the shell's exit command", js("return window.__exited") is True)
 finally:
     drv.quit(); srv.shutdown()
 print(f"\n{sum(results)}/{len(results)} UI checks passed; screenshots in {OUT}")

@@ -1,7 +1,7 @@
 //! Drives the REAL llama-server binary (b12244) with a tiny random-weight gemma3 GGUF.
 //! Skipped unless MG_REAL_LLAMA_DIR (folder with llama-server + libs) and MG_TINY_GGUF are set.
 #![cfg(unix)]
-use mg_core::{backend, config::Config, guard, hw::Hardware, http, plan::Bandwidth, GIB};
+use mg_core::{backend, config::Config, guard, hw::Hardware, http, GIB};
 use serde_json::json;
 use std::{fs, os::unix::fs::symlink, path::PathBuf, sync::atomic::AtomicBool, time::Duration};
 
@@ -18,9 +18,9 @@ fn real_llama_server_end_to_end() {
     fs::copy(&gguf, models.join("medgemma-4b-it-F32.gguf")).unwrap();   // classified as the 4B family
     symlink(PathBuf::from(&dir), app.join("backend/cpu")).unwrap();
 
-    let cfg = Config { compute: "cpu".into(), model_dir: models.display().to_string(), ..Default::default() };
-    let hw = Hardware { total_ram: 16 * GIB, free_ram: 8 * GIB, ..Default::default() };
-    let (plan, compute, _) = backend::prepare_with(&cfg, &hw, &app, Bandwidth { ram_gbps: 20.0, disk_mbps: 500.0 }).expect("prepare");
+    let cfg = Config { compute: "cpu".into(), model_dir: models.display().to_string(), model: "4b".into(), quant: "16bit".into(), ..Default::default() };
+    let hw = Hardware { total_ram: 32 * GIB, free_ram: 8 * GIB, ..Default::default() };
+    let (plan, compute, _) = backend::prepare_with(&cfg, &hw, &app).expect("prepare");
     assert!(!plan.multimodal, "tiny model has no mmproj");
 
     let log = app.join("backend.log");

@@ -1,5 +1,5 @@
 ; Clinora - Inno Setup 6.3+ script. Built in CI (see .github/workflows/build.yml).
-; Build flags:  /DAppVersion=1.0.0   /DBundleWebView2   (ships the offline WebView2 runtime installer)
+; Build flags:  /DAppVersion=1.1.0   /DBundleWebView2   (ships the offline WebView2 runtime installer)
 ;               /DSign + /Smgsign=<command>   (Authenticode-signs the installer AND the uninstaller; used in CI)
 ; Silent install:  setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART [/DIR="..."] [/TASKS=desktopicon]
 ;                  [/COMPUTE=cpu|gpu] [/MODELDIR="D:\models"] [/COPYMODEL=1]
@@ -7,7 +7,7 @@
 ;   - /COMPUTE=gpu without a usable GPU, an invalid value, or a /MODELDIR folder that does not exist: setup refuses (exit code 1) and
 ;     changes nothing. The reason is written to the setup log (/LOG=...).
 #ifndef AppVersion
-  #define AppVersion "1.0.0"
+  #define AppVersion "1.1.0"
 #endif
 
 [Setup]
@@ -141,7 +141,8 @@ var
   // effective starting choices: command line first, then the previous installation, then the defaults
   EffCompute, EffModelDir: String;
   // files to copy into the install folder (decided and size-checked in PrepareToInstall)
-  CopyModelSrc, CopyMmprojSrc: String;
+  CopyList: TStringList;
+  CopyTotalMB: Integer;
 
 // ---------- helpers ----------
 // Inno's TStringList has no Values[] property: look up KEY=VALUE lines ourselves
@@ -384,10 +385,11 @@ begin
   UpdateComputePage;
 end;
 
-// ---------- page 2: model folder + automatic variant choice ----------
+// ---------- page 2: model folder + which of the four choices (4B/27B x 8-bit/16-bit) it offers; the user picks one in the app ----------
 procedure UpdateModelPageCore;
 var
   D: String;
+  I: Integer;
 begin
   ModelOk := False;
   lblPlan.Font.Color := clRed;
@@ -410,15 +412,13 @@ begin
   else
   begin
     ModelOk := True;
-    lblPlan.Font.Color := clWindowText;
-    lblPlan.Caption := 'Selected automatically: ' + KVal(Plan, 'family') + ' (' + KVal(Plan, 'quant') + ')' +
-      Tern(KVal(Plan, 'multimodal') = '1', ' - multimodal (images + documents)', ' - TEXT ONLY, no vision file found') + #13#10 +
-      'Estimated speed on this PC: ' + KVal(Plan, 'speed') + ' (' + KVal(Plan, 'verdict') + ').' + #13#10 +
-      'Memory: ' + KVal(Plan, 'gpu_gb') + ' GB in GPU, ' + KVal(Plan, 'ram_gb') + ' GB in RAM' +
-      Tern(KVal(Plan, 'streamed_gb') <> '0.0', ', ' + KVal(Plan, 'streamed_gb') + ' GB re-read from the drive for every token', '') +
-      ' (RAM usable now: ' + KVal(Plan, 'budget_gb') + ' GB = free RAM minus 1 GB kept for Windows).' + #13#10 +
-      'Drive speed ' + KVal(Plan, 'disk_mbps') + ' MB/s, memory speed ' + KVal(Plan, 'ram_gbps') + ' GB/s.' +
-      Tern(KVal(Plan, 'note') <> '', #13#10 + KVal(Plan, 'note'), '');
+    if StrToIntDef(KVal(Plan, 'usable'), 0) > 0 then lblPlan.Font.Color := clWindowText else lblPlan.Font.Color := clRed;
+    lblPlan.Caption := 'Model files found. You choose the model and precision inside the app (Model menu); nothing is chosen automatically.' + #13#10;
+    for I := 0 to 3 do
+      lblPlan.Caption := lblPlan.Caption + #13#10 + KVal(Plan, 'line.' + IntToStr(I));
+    if StrToIntDef(KVal(Plan, 'usable'), 0) = 0 then
+      lblPlan.Caption := lblPlan.Caption + #13#10#13#10 + 'None of the model files found here meets the memory requirement of this PC (installed RAM: ' + KVal(Plan, 'installed_gb') + ' GB), so the app will show a red warning and not start them.';
+    if KVal(Plan, 'note') <> '' then lblPlan.Caption := lblPlan.Caption + #13#10#13#10 + KVal(Plan, 'note');
   end;
   if WizardForm.CurPageID = ModelPage.ID then WizardForm.NextButton.Enabled := ModelOk;
 end;
@@ -426,7 +426,7 @@ end;
 procedure UpdateModelPage;
 begin
   UpdateModelPageCore;
-  LogState('model', 'ok=' + Tern(ModelOk, '1', '0') + ' choice=[' + KVal(Plan, 'family') + ' ' + KVal(Plan, 'quant') + '] speed=[' + KVal(Plan, 'speed') + '] verdict=[' + KVal(Plan, 'verdict') + ']');
+  LogState('model', 'ok=' + Tern(ModelOk, '1', '0') + ' variants=' + KVal(Plan, 'variants') + ' usable=' + KVal(Plan, 'usable'));
 end;
 
 procedure ModelDirChange(Sender: TObject);
@@ -474,7 +474,7 @@ begin
 
   ModelPage := CreateInputDirPage(ComputePage.ID, 'MedGemma model files',
     'Where are the MedGemma model files?',
-    'Select the folder (hard disk or USB drive) that contains the MedGemma .gguf files. Setup picks the largest variant that runs at a usable speed on this PC: 27B multimodal (8-bit first), and 4B only if 27B would be too slow. Files stay where they are unless you tick the box below.',
+    'Select the folder (hard disk or USB drive) that contains the MedGemma .gguf files. Setup lists which of MedGemma 4B / 27B in 8-bit / 16-bit it finds and whether this PC has the memory each needs; you choose in the app. Files stay where they are unless you tick the box below.',
     False, '');
   ModelPage.Add('');
   ModelPage.Values[0] := EffModelDir;
@@ -492,7 +492,7 @@ begin
   chkCopy.Parent := ModelPage.Surface;
   chkCopy.Width := ModelPage.SurfaceWidth;
   chkCopy.Top := lblPlan.Top + lblPlan.Height + ScaleY(6);
-  chkCopy.Caption := 'Copy the selected model files into the install folder';
+  chkCopy.Caption := 'Copy the model files found into the install folder';
   chkCopy.Checked := ExpandConstant('{param:COPYMODEL|0}') = '1';
 
   // Attach handlers LAST: they touch lblHw/lblWarn/lblPlan, which must exist before any event can fire
@@ -722,15 +722,16 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   D, ModelDirNow: String;
   FreeMB, TotalMB: Cardinal;
-  FreeI, NeedMB: Integer;
+  FreeI, NeedMB, I: Integer;
 begin
   Result := '';
   D := AddBackslash(WizardDirValue);
   AppDirIsOurs := (not DirExists(D)) or FileExists(D + 'medgemma-offline.exe') or DirIsEmpty(D);
   ModelDirNow := CleanPath(ModelPage.Values[0]);
 
-  CopyModelSrc := '';
-  CopyMmprojSrc := '';
+  if CopyList = nil then CopyList := TStringList.Create;
+  CopyList.Clear;
+  CopyTotalMB := 0;
   if chkCopy.Checked and (ModelDirNow <> '') then
   begin
     if (not RunProbe('plan --dir ' + QuoteArg(ModelDirNow) + ' --compute ' + ComputeName, Plan)) or (KVal(Plan, 'status') <> 'ok') then
@@ -738,10 +739,12 @@ begin
       Result := 'The model files could not be analysed, so they cannot be copied into the install folder. Untick the copy option or select another folder.';
       Exit;
     end;
-    CopyModelSrc := KVal(Plan, 'model_path');
-    CopyMmprojSrc := KVal(Plan, 'mmproj_path');
+    // every usable variant found (each with its own vision file) is copied, so every choice stays available in the app
+    for I := 0 to StrToIntDef(KVal(Plan, 'copy_count'), 0) - 1 do
+      CopyList.Add(KVal(Plan, 'copy.' + IntToStr(I)));
+    CopyTotalMB := StrToIntDef(KVal(Plan, 'copy_mb'), 0);
     // enough room for the copy (plus 1 GB for the program itself)? A half-written 20 GB file must never be left behind.
-    NeedMB := StrToIntDef(KVal(Plan, 'model_mb'), 0) + StrToIntDef(KVal(Plan, 'mmproj_mb'), 0) + 1024;
+    NeedMB := CopyTotalMB + 1024;
     if GetSpaceOnDisk(ExtractFileDrive(D) + '\', True, FreeMB, TotalMB) then
     begin
       FreeI := Integer(FreeMB);
@@ -767,7 +770,7 @@ begin
   S := S + 'Processor:' + NewLine + Space + Tern(GpuSelected, 'GPU (Vulkan) - the CPU engine is installed as well', 'CPU') + NewLine + NewLine;
   S := S + 'Model folder:' + NewLine + Space + CleanPath(ModelPage.Values[0]);
   if chkCopy.Checked then
-    S := S + NewLine + Space + '(the selected model files are copied into the install folder)';
+    S := S + NewLine + Space + '(the model files found are copied into the install folder)';
   if MemoTasksInfo <> '' then
     S := S + NewLine + NewLine + MemoTasksInfo;
   Result := S;
@@ -800,16 +803,18 @@ var
   Json: TArrayOfString;
   ModelDir, Dst, Esc: String;
   Copied: Boolean;
+  I: Integer;
 begin
   if CurStep <> ssPostInstall then Exit;
   ModelDir := CleanPath(ModelPage.Values[0]);
 
-  if CopyModelSrc <> '' then
+  if (CopyList <> nil) and (CopyList.Count > 0) then
   begin
     Dst := ExpandConstant('{app}\models');
     ForceDirectories(Dst);
-    Copied := CopyOne(CopyModelSrc, Dst);
-    if Copied and (CopyMmprojSrc <> '') then Copied := CopyOne(CopyMmprojSrc, Dst);
+    Copied := True;
+    for I := 0 to CopyList.Count - 1 do
+      if Copied then Copied := CopyOne(CopyList[I], Dst);
     if Copied then
       ModelDir := Dst
     else
@@ -872,4 +877,5 @@ procedure DeinitializeSetup;
 begin
   if Hw <> nil then Hw.Free;
   if Plan <> nil then Plan.Free;
+  if CopyList <> nil then CopyList.Free;
 end;

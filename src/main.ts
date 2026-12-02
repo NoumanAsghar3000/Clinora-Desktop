@@ -2,18 +2,22 @@ import "./style.css";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { processFile, type Att } from "./attachments";
+import { answerMode } from "./mode";
 import { CameraSession } from "./camera";
-import { buildMessages, streamChat, type Turn } from "./chat";
+import { buildMessages, streamChat, type AnswerMode, type Turn } from "./chat";
 import { md } from "./md";
 import { buildReportPdf, isStructured, parseSections, type ReportFile } from "./report";
 
-interface Status { state: "need_model_folder" | "loading" | "ready" | "idle" | "error"; message: string; model_dir: string; compute: string;
-  model: string; quant: string; family: string; multimodal: boolean; ctx: number; note: string; idle_minutes: number;
-  tps_best: number; tps_worst: number; verdict: string; streamed_gb: number; forced: boolean; model_file: string; gpu_available?: boolean; seq?: number }
-interface Variant { file: string; family: string; quant: string; size_gb: number; multimodal: boolean; tps_best: number; tps_worst: number; verdict: string; streamed_gb: number; auto: boolean; current: boolean }
+interface Option { model: "4b" | "27b"; quant: "8bit" | "16bit"; label: string; required_gb: number; memory_ok: boolean; installed: boolean; file: string; multimodal: boolean }
+interface Status { state: "need_model_folder" | "loading" | "ready" | "idle" | "blocked" | "error"; message: string; model_dir: string; compute: string;
+  model: string; quant: string; family: string; multimodal: boolean; ctx: number; note: string; idle_minutes: number; model_file: string;
+  sel_model: string; sel_quant: string; total_gb: number; cpu_available: boolean; gpu_available: boolean; warnings: string[]; options: Option[];
+  platform: string; version: string; seq?: number }
+interface UpdateInfo { available: boolean; current: string; latest: string; url: string; notes: string; asset: string }
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]!));
+const QUANT_LABEL: Record<string, string> = { "8bit": "8-bit", "16bit": "16-bit" };
 
 let st: Status | null = null;
 let atts: Att[] = []; let pending = 0;
@@ -32,20 +36,17 @@ function render(s: Status) {
   const badge = $("badge"); const gate = $("gate"); const body = $("gate-body");
   badge.className = "badge";
   $<HTMLSelectElement>("mem").value = String(s.idle_minutes);
-  const csel = $<HTMLSelectElement>("compute");
-  csel.value = s.compute === "gpu" ? "gpu" : "cpu";
-  (csel.querySelector('option[value="gpu"]') as HTMLOptionElement).disabled = !s.gpu_available && s.compute !== "gpu";
-  showWarn(s);
-  // the estimates depend on the folder, the processor and the loaded file: refresh when any of them changes (not only the file name)
-  const vkey = `${s.model_dir}|${s.compute}|${s.model_file}`;
-  if ((s.state === "ready" || s.state === "idle") && vkey !== lastVariantKey) { lastVariantKey = vkey; lastVariantFile = s.model_file; void refreshVariants(); }
-  if (s.state === "ready" || s.state === "error" || s.state === "need_model_folder") waiters.splice(0).forEach((w) => w(s.state === "ready"));
+  showWarn();
+  buildMenus();
+  if (s.state === "ready" || s.state === "error" || s.state === "need_model_folder" || s.state === "blocked") waiters.splice(0).forEach((w) => w(s.state === "ready"));
   if (s.state === "idle") {
     badge.textContent = "model unloaded · RAM freed"; gate.hidden = true;
   } else if (s.state === "ready") {
     badge.classList.add("ok");
     badge.textContent = `${s.family} ${s.quant} · ${s.compute.toUpperCase()}${s.multimodal ? " · vision" : " · text only"}`;
     gate.hidden = true;
+  } else if (s.state === "blocked") {
+    badge.classList.add("bad"); badge.textContent = "cannot start · see warning"; gate.hidden = true;     // a red warning, not a dead end: the Model menu stays usable
   } else if (s.state === "loading") {
     badge.textContent = "loading model…";
     gate.hidden = false;
@@ -73,50 +74,142 @@ function render(s: Status) {
   }
   updateSend();
 }
-let lastVariantFile = "";
-let lastVariantKey = "";
-let variantList: Variant[] = [];
-const fmtTps = (a: number, b: number) => (Math.abs(a - b) < 0.05 ? `~${a.toFixed(1)}` : `~${b.toFixed(1)}-${a.toFixed(1)}`) + " tok/s";
-function showWarn(s: Status) {
-  const w = $("warn");
-  const slow = s.state !== "need_model_folder" && s.model_file && (s.forced || s.verdict.startsWith("batch") || s.verdict === "impractical");
-  if (!slow) { w.hidden = true; return; }
-  w.hidden = false; w.classList.toggle("forced", s.forced);
-  w.textContent = (s.forced ? "FORCED SLOW VARIANT. " : "") + `Estimated speed on this PC: ${fmtTps(s.tps_best, s.tps_worst)} (${s.verdict}). ` +
-    (s.streamed_gb > 0.5 ? `About ${s.streamed_gb.toFixed(1)} GB of weights must be re-read from the drive for every token. ` : "") +
-    `A 1,000-token report could take about ${fmtDuration(1000 / Math.max(s.tps_worst, 0.005))}. Choose a smaller variant in the header, or add RAM / a faster drive / a GPU.`;
+
+/** RED warnings: unmet memory requirement, "CPU / GPU is not available in Current System", a blocked pick, and the reason of the last refused menu action. */
+let flash = ""; let flashTimer = 0;
+function flashWarn(msg: string) { flash = msg; showWarn(); clearTimeout(flashTimer); flashTimer = window.setTimeout(() => { flash = ""; showWarn(); }, 9000); }
+function showWarn() {
+  const w = $("warn"); const list: string[] = [];
+  if (st && st.state !== "need_model_folder") { for (const x of st.warnings ?? []) list.push(x); if (st.state === "blocked" && st.message && !list.includes(st.message)) list.push(st.message); }
+  if (flash && !list.includes(flash)) list.push(flash);
+  w.hidden = !list.length; w.classList.toggle("hw", list.length > 0);
+  w.innerHTML = list.map((x) => `<div>${esc(x)}</div>`).join("");
 }
-async function refreshVariants() {
-  const sel = $<HTMLSelectElement>("variant");
-  try {
-    const vs = await invoke<Variant[]>("list_variants"); variantList = vs;
-    sel.innerHTML = `<option value="">Automatic (recommended)</option>` + vs.map((v) =>
-      `<option value="${esc(v.file)}"${v.current ? " selected" : ""}>${esc(v.family.replace("MedGemma ", ""))} ${esc(v.quant)} · ${v.size_gb.toFixed(1)} GB · ${esc(fmtTps(v.tps_best, v.tps_worst))}${v.auto ? " · auto" : ""}</option>`).join("");
-  } catch { sel.innerHTML = `<option value="">Automatic</option>`; }
+
+/* ---------------- menu bar: File / Model / Help ---------------- */
+type Item = { act: string; label: string; checked?: boolean; disabled?: boolean; note?: string; red?: boolean; arg?: string; kind?: "radio" | "action" };
+const lastAnswer = () => { let r: HTMLElement | null = null; answers.forEach((_v, k) => { r = k; }); return r as HTMLElement | null; };
+function itemsHtml(rows: (Item | "sep" | { label: string } | { req: string; bad: boolean })[]): string {
+  return rows.map((r) => {
+    if (r === "sep") return `<div class="sep"></div>`;
+    if ("req" in r) return `<div class="req${r.bad ? " bad" : ""}"><span>${esc(r.req.split("|")[0])}</span><span>${esc(r.req.split("|")[1])}</span></div>`;
+    if (!("act" in r)) return `<div class="lbl">${esc(r.label)}</div>`;
+    const mark = r.kind === "radio" ? `<span class="mark">${r.checked ? "●" : "○"}</span>` : "";
+    return `<button class="it" role="${r.kind === "radio" ? "menuitemradio" : "menuitem"}" ${r.kind === "radio" ? `aria-checked="${!!r.checked}"` : ""} data-act="${r.act}" data-arg="${esc(r.arg ?? "")}"${r.disabled ? " disabled" : ""}>` +
+      `<span class="row1">${mark}<span>${esc(r.label)}</span></span>${r.note ? `<small class="${r.red ? "red" : ""}">${esc(r.note)}</small>` : ""}</button>`;
+  }).join("");
 }
-const MIN_TPS = 0.5;
-$("compute").onchange = async (e) => {
-  const sel = e.target as HTMLSelectElement; const want = sel.value;
-  const revert = () => { sel.value = st?.compute === "gpu" ? "gpu" : "cpu"; };
-  if (busy) { revert(); return; }                          // switching restarts the engine: never in the middle of an answer
-  try { await invoke("set_compute", { compute: want }); }
-  catch (err) { revert(); const w = $("warn"); w.hidden = false; w.classList.remove("forced"); w.textContent = String(err); }
-};
-function fmtDuration(sec: number) { return sec < 5400 ? `${Math.max(1, Math.round(sec / 60))} minutes` : `${(sec / 3600).toFixed(1)} hours`; }
-$("variant").onchange = (e) => {
-  const sel = e.target as HTMLSelectElement; const file = sel.value; const v = variantList.find((x) => x.file === file);
-  const revert = () => { sel.value = lastVariantFile; };
-  if (v && v.tps_worst < MIN_TPS) {                       // strong, blocking warning before loading a too-slow variant
-    $("force-text").textContent = `${v.family} ${v.quant} (${v.size_gb.toFixed(1)} GB) is estimated at ${fmtTps(v.tps_best, v.tps_worst)} on this PC` +
-      (v.streamed_gb > 0.5 ? `, because about ${v.streamed_gb.toFixed(1)} GB of weights must be re-read from the drive for every generated token` : "") +
-      `. A 1,000-token report could take about ${fmtDuration(1000 / Math.max(v.tps_worst, 0.005))}.`;
-    $("force").hidden = false;
-    $("force-no").onclick = () => { $("force").hidden = true; revert(); };
-    $("force-yes").onclick = () => { $("force").hidden = true; void invoke("choose_variant", { file }); };
-    return;
+const setDd = (id: string, html: string) => { const el = $(id); if (el.dataset.h !== html) { el.dataset.h = html; el.innerHTML = html; } };   // untouched while nothing changed: a menu that is open is never rebuilt under the cursor
+function buildMenus() {
+  const hasAnswer = !!lastAnswer();
+  setDd("dd-file", itemsHtml([
+    { act: "new-case", label: "New Case", kind: "action" },
+    { act: "save-report", label: "Save Report as PDF…", kind: "action", disabled: !hasAnswer || busy, note: hasAnswer ? "" : "Available after the first answer" },
+    "sep",
+    { act: "exit", label: "Exit", kind: "action" },
+  ]));
+  setDd("dd-help", itemsHtml([
+    { act: "check-updates", label: "Check for Updates…", kind: "action" },
+    { act: "about", label: "About Clinora", kind: "action" },
+  ]));
+  // ----- Model menu
+  const s = st; const total = s?.total_gb ?? 0; const opts = s?.options ?? [];
+  const known = !!s && s.state !== "need_model_folder" && opts.some((o) => o.installed);
+  const curM = s?.sel_model ?? ""; const curQ = s?.sel_quant ?? "";
+  const find = (m: string, q: string) => opts.find((o) => o.model === m && o.quant === q);
+  const why = (o?: Option): { disabled: boolean; note: string; red: boolean } => {
+    if (!o) return { disabled: true, note: "", red: false };
+    if (!o.memory_ok) return { disabled: true, note: `Needs ${o.required_gb} GB of memory (${o.label}); this computer has ${total} GB`, red: true };
+    if (!o.installed) return { disabled: true, note: "Not found in the model folder", red: false };
+    return { disabled: false, note: "", red: false };
+  };
+  const rows: (Item | "sep" | { label: string } | { req: string; bad: boolean })[] = [{ label: "Select Model" }];
+  for (const m of ["4b", "27b"] as const) {
+    const w = why(find(m, curQ || "8bit")); rows.push({ act: "model", arg: m, label: `MedGemma ${m.toUpperCase()}`, kind: "radio", checked: curM === m, disabled: busy || (!known && !s) || (w.disabled && curM !== m), note: curM === m ? "" : w.note, red: w.red });
   }
-  void invoke("choose_variant", { file });
-};
+  rows.push({ label: "Select Quantization" });
+  for (const q of ["8bit", "16bit"] as const) {
+    const w = why(find(curM || "4b", q)); rows.push({ act: "quant", arg: q, label: QUANT_LABEL[q], kind: "radio", checked: curQ === q, disabled: busy || (!known && !s) || (w.disabled && curQ !== q), note: curQ === q ? "" : w.note, red: w.red });
+  }
+  rows.push({ label: "Switch CPU / GPU" });
+  const cpuOk = !!s?.cpu_available, gpuOk = !!s?.gpu_available;
+  rows.push({ act: "compute", arg: "cpu", label: "CPU", kind: "radio", checked: s?.compute !== "gpu", disabled: busy || !cpuOk, note: cpuOk ? "" : "CPU is not available in Current System", red: !cpuOk });
+  rows.push({ act: "compute", arg: "gpu", label: "GPU", kind: "radio", checked: s?.compute === "gpu", disabled: busy || !gpuOk, note: gpuOk ? "" : "GPU is not available in Current System", red: !gpuOk });
+  rows.push("sep", { act: "folder", label: "Change Model Folder…", kind: "action", disabled: busy }, "sep", { label: `Minimum memory (this computer: ${total || "?"} GB)` });
+  for (const o of opts) rows.push({ req: `${o.label}|${o.required_gb} GB${o.memory_ok ? "" : " - not met"}`, bad: !o.memory_ok });
+  setDd("dd-model", itemsHtml(rows));
+}
+let openMenu = "";
+function setMenu(name: string) {
+  openMenu = name;
+  for (const b of document.querySelectorAll<HTMLButtonElement>(".mb-btn")) b.setAttribute("aria-expanded", String(b.dataset.menu === name));
+  for (const n of ["file", "model", "help"]) $("dd-" + n).hidden = n !== name;
+}
+for (const b of document.querySelectorAll<HTMLButtonElement>(".mb-btn")) {
+  b.onclick = (e) => { e.stopPropagation(); if (b.dataset.menu !== openMenu) buildMenus(); setMenu(openMenu === b.dataset.menu ? "" : b.dataset.menu!); };
+  b.onmouseenter = () => { if (openMenu && openMenu !== b.dataset.menu) { buildMenus(); setMenu(b.dataset.menu!); } };
+}
+document.addEventListener("click", () => setMenu(""));
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && openMenu) setMenu(""); });
+for (const n of ["file", "model", "help"]) {
+  $("dd-" + n).addEventListener("click", (e) => {
+    e.stopPropagation();
+    const b = (e.target as HTMLElement).closest<HTMLButtonElement>("button.it"); if (!b || b.disabled) return;
+    setMenu(""); void runMenu(b.dataset.act!, b.dataset.arg ?? "");
+  });
+}
+async function runMenu(act: string, arg: string) {
+  try {
+    if (act === "new-case") newCase();
+    else if (act === "save-report") { const el = lastAnswer(); if (el) openCase(el); }
+    else if (act === "exit") { abort?.abort(); await invoke("exit_app"); }
+    else if (act === "model" && st) { if (arg !== st.sel_model) await invoke("select_model", { model: arg, quant: st.sel_quant || "8bit" }); }
+    else if (act === "quant" && st) { if (arg !== st.sel_quant) await invoke("select_model", { model: st.sel_model || "4b", quant: arg }); }
+    else if (act === "compute") { if (arg !== st?.compute) await invoke("set_compute", { compute: arg }); }
+    else if (act === "folder") await invoke<boolean>("pick_model_folder");
+    else if (act === "check-updates") await showUpdateDialog();
+    else if (act === "about") await showAbout();
+  } catch (err) { flashWarn(String(err)); }
+}
+
+/* ---------------- info dialog, About, updates ---------------- */
+function infoDialog(title: string, bodyHtml: string, buttons: { text: string; primary?: boolean; onClick?: () => void }[]) {
+  $("info-title").textContent = title; $("info-body").innerHTML = bodyHtml;
+  const box = $("info-btns"); box.innerHTML = "";
+  for (const b of buttons) { const el = document.createElement("button"); el.className = b.primary ? "primary" : "ghost"; el.textContent = b.text; el.onclick = () => { $("info").hidden = true; b.onClick?.(); }; box.appendChild(el); }
+  $("info").hidden = false; (box.lastElementChild as HTMLElement | null)?.focus();
+}
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("info").hidden) $("info").hidden = true; });
+async function showAbout() {
+  let v = st?.version ?? "", plat = st?.platform ?? "";
+  try { const i = await invoke<{ version: string; platform: string; repo: string }>("app_info"); v = i.version; plat = i.platform; } catch { /* keep the status values */ }
+  infoDialog("About Clinora", `<div class="about-row"><span>Version</span><span>${esc(v)}</span></div><div class="about-row"><span>Platform</span><span>${esc(plat === "windows" ? "Windows" : plat === "linux" ? "Linux" : plat)}</span></div>
+    <div class="about-row"><span>Model</span><span>${esc(st && st.family ? `${st.family} ${st.quant} (${st.compute.toUpperCase()})` : "not loaded")}</span></div>
+    <p>Clinora is an offline clinical assistant built on Google's MedGemma. All analysis runs on this computer; no patient data leaves it.</p>
+    <p class="muted">Decision support only. A qualified clinician must verify every finding. Not for direct diagnosis. The only network request the app can make is the optional update check against this project's GitHub releases (it sends no patient or personal data; set "check_updates": false in config.json to switch the automatic check off).</p>`, [{ text: "Close", primary: true }]);
+}
+function updateBody(u: UpdateInfo) {
+  return `<p><b>Version ${esc(u.latest)}</b> is available (you have ${esc(u.current)}).</p>${u.asset ? `<p class="muted">Recommended file for this computer: <code>${esc(u.asset)}</code></p>` : ""}${u.notes.trim() ? `<div class="notes">${esc(u.notes.trim())}</div>` : ""}
+    <p class="muted">The download page also has the checksums and signatures. Close Clinora before installing.</p>`;
+}
+async function openRelease(url: string) { try { await invoke("open_release_page", { url }); } catch (e) { flashWarn(String(e)); } }
+async function showUpdateDialog() {
+  infoDialog("Check for Updates", `<div class="spin"></div><p class="muted">Contacting GitHub…</p>`, [{ text: "Close" }]);
+  try {
+    const u = await invoke<UpdateInfo>("check_for_updates");
+    if (u.available) infoDialog("Update available", updateBody(u), [{ text: "Later" }, { text: "Open download page", primary: true, onClick: () => void openRelease(u.url) }]);
+    else infoDialog("Check for Updates", `<p class="ok"><b>Clinora is up to date.</b></p><p class="muted">Installed version ${esc(u.current)}; latest release ${esc(u.latest || u.current)}.</p>`, [{ text: "Close", primary: true }]);
+  } catch (e) { infoDialog("Check for Updates", `<p class="red">${esc(String(e))}</p><p class="muted">Updates are optional: Clinora keeps working offline.</p>`, [{ text: "Close", primary: true }]); }
+}
+function showUpdateBar(u: UpdateInfo) {
+  let skipped = ""; try { skipped = localStorage.getItem("mg-update-dismissed") ?? ""; } catch { /* ignore */ }
+  if (!u.available || skipped === u.latest) return;
+  const bar = $("update"); bar.hidden = false;
+  bar.innerHTML = `<span class="grow">🔔 <b>Clinora ${esc(u.latest)}</b> is available (you have ${esc(u.current)}).</span><button class="go" id="up-go">View release</button><button id="up-no" title="Hide this notice for this version">Dismiss</button>`;
+  $("up-go").onclick = () => infoDialog("Update available", updateBody(u), [{ text: "Later" }, { text: "Open download page", primary: true, onClick: () => void openRelease(u.url) }]);
+  $("up-no").onclick = () => { bar.hidden = true; try { localStorage.setItem("mg-update-dismissed", u.latest); } catch { /* ignore */ } };
+}
+
 $("mem").onchange = (e) => { void invoke("set_memory_mode", { minutes: Number((e.target as HTMLSelectElement).value) }); };
 /** Reload the model after an idle unload and wait until it is ready (or failed). */
 function wake(): Promise<boolean> {
@@ -137,8 +230,9 @@ function renderChips() {
   const box = $("chips"); box.innerHTML = "";
   for (const a of atts) {
     const d = document.createElement("div"); d.className = "chip";
-    d.innerHTML = `${a.thumb ? `<img src="${a.thumb}" alt="">` : `<div class="ico">📄</div>`}<div><span>${esc(a.name)}</span><small class="${a.warn ? "err" : ""}">${esc(a.warn || a.label)}</small></div><button title="Remove">✕</button>`;
-    d.querySelector("button")!.onclick = () => { atts = atts.filter((x) => x.id !== a.id); renderChips(); };
+    d.innerHTML = `${a.thumb ? `<img src="${a.thumb}" alt="">` : `<div class="ico">📄</div>`}<div><span>${esc(a.name)}</span><small class="${a.warn ? "err" : ""}">${esc(a.warn || a.label)}</small>${a.kind === "image" && a.images.length ? `<button class="rad${a.radiology ? " on" : ""}" title="Radiology images get the full structured report (Findings / Impression / Recommendations). Click if the guess is wrong." aria-pressed="${a.radiology}">${a.radiology ? "Radiology ✓" : "Not radiology"}</button>` : ""}</div><button class="rm" title="Remove">✕</button>`;
+    d.querySelector<HTMLButtonElement>("button.rm")!.onclick = () => { atts = atts.filter((x) => x.id !== a.id); renderChips(); };
+    const rad = d.querySelector<HTMLButtonElement>("button.rad"); if (rad) rad.onclick = () => { a.radiology = !a.radiology; renderChips(); };
     box.appendChild(d);
   }
   if (pending) { const d = document.createElement("div"); d.className = "chip busy"; d.innerHTML = `<div class="ico">⏳</div><span>Reading ${pending} file(s)…</span>`; box.appendChild(d); }
@@ -184,7 +278,7 @@ $("cam-shot").onclick = () => {
 
 /* ---------------- chat ---------------- */
 const input = $<HTMLTextAreaElement>("input"); const sendBtn = $<HTMLButtonElement>("send");
-function updateSend() { sendBtn.disabled = !busy && ((st?.state !== "ready" && st?.state !== "idle") || pending > 0 || (!input.value.trim() && !atts.some((a) => a.images.length || a.text))); sendBtn.textContent = busy ? "■" : "➤"; }
+function updateSend() { buildMenus(); sendBtn.disabled = !busy && ((st?.state !== "ready" && st?.state !== "idle") || pending > 0 || (!input.value.trim() && !atts.some((a) => a.images.length || a.text))); sendBtn.textContent = busy ? "■" : "➤"; }
 input.addEventListener("input", () => { input.style.height = "auto"; input.style.height = Math.min(input.scrollHeight, 180) + "px"; updateSend(); });
 // Enter that commits an IME composition (Urdu, Chinese, Japanese ...) is not "send"
 input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); } });
@@ -198,13 +292,14 @@ function addMsg(role: "user" | "assistant", html: string): HTMLElement {
 }
 
 /** Findings / Impression / Recommendations as clinical cards when the answer is structured, plain markdown otherwise. */
-function renderAnswer(el: HTMLElement, text: string) {
-  if (!isStructured(text)) { el.innerHTML = md(text); return; }
+function renderAnswer(el: HTMLElement, text: string, mode: AnswerMode) {
+  // Output rules: report cards ONLY when a radiology image was attached (mode "report"); text-only / documents-only / text + documents is always a normal answer
+  if (mode !== "report" || !isStructured(text)) { el.innerHTML = md(text); return; }
   const s = parseSections(text);
   const card = (cls: string, title: string, body: string) => (body.trim() ? `<section class="sec ${cls}"><h3>${title}</h3>${md(body)}</section>` : "");
   el.innerHTML = (s.summary.trim() ? md(s.summary) : "") + card("find", "Findings", s.findings) + card("imp", "Impression", s.impression) + card("rec", "Recommendations", s.recommendations);
 }
-const answers = new Map<HTMLElement, { question: string; answer: string; files: ReportFile[]; model: string }>();
+const answers = new Map<HTMLElement, { question: string; answer: string; files: ReportFile[]; model: string; mode: AnswerMode }>();
 
 async function send() {
   if (!st || busy || (st.state !== "ready" && st.state !== "idle")) return;
@@ -219,7 +314,8 @@ async function send() {
     if (!ok) { note.innerHTML = `<span class="err">The model could not be reloaded. See the message on screen.</span>`; return; }
     note.parentElement?.remove();
   }
-  if (!st!.multimodal && nImg) { addMsg("assistant", `<span class="err">The loaded model is text-only, so images / scanned pages cannot be analysed. Add the 4B mmproj file to the model folder.</span>`); }
+  if (!st!.multimodal && nImg) { addMsg("assistant", `<span class="err">The loaded model is text-only, so images / scanned pages cannot be analysed. Add the matching mmproj file to the model folder, or remove the images.</span>`); return; }
+  const mode = answerMode(sent);
   const thumbs = sent.flatMap((a) => a.images).map((u) => `<img src="${u}" alt="">`).join("");
   const names = sent.filter((a) => !a.images.length).map((a) => `<span class="tag">📄 ${esc(a.name)}</span>`).join(" ");
   addMsg("user", `${thumbs ? `<div class="thumbs">${thumbs}</div>` : ""}${names}${names ? "<br>" : ""}${esc(text)}`);
@@ -227,10 +323,10 @@ async function send() {
 
   const epoch = caseEpoch;
   const out = addMsg("assistant", `<span class="muted">Analysing… (large images/PDFs can take a while on CPU)</span>`);
-  const msgs = buildMessages(history, text, sent, st!.ctx);
+  const msgs = buildMessages(history, text, sent, st!.ctx, mode);
   let acc = ""; let speed = ""; let nTok = 0; let tFirst = 0; busy = true; abort = new AbortController(); updateSend();
   try {
-    await streamChat(msgs, (d) => { acc += d; nTok++; if (!tFirst) tFirst = performance.now(); const dt = (performance.now() - tFirst) / 1000; if (dt > 1.5) $("live").textContent = `⚡ ${(nTok / dt).toFixed(2)} tok/s (live)`; renderAnswer(out, acc); $("messages").scrollTop = 1e9; }, abort.signal,
+    await streamChat(msgs, (d) => { acc += d; nTok++; if (!tFirst) tFirst = performance.now(); const dt = (performance.now() - tFirst) / 1000; if (dt > 1.5) $("live").textContent = `⚡ ${(nTok / dt).toFixed(2)} tok/s (live)`; renderAnswer(out, acc, mode); $("messages").scrollTop = 1e9; }, abort.signal,
       (t) => { speed = `⚡ ${t.tps.toFixed(2)} tok/s measured · ${t.tokens} tokens`; });
   } catch (e) {
     if ((e as Error).name !== "AbortError") out.innerHTML += `<p class="err">${esc(String(e instanceof Error ? e.message : e))}</p>`;
@@ -240,9 +336,9 @@ async function send() {
     const doc = sent.filter((a) => a.text).map((a) => `[file: ${a.name}]`).join(" ");
     history.push({ role: "user", text: `${text} ${doc}`.trim() }, { role: "assistant", text: acc });
     if (acc.trim()) {
-      const files: ReportFile[] = sent.map((a) => ({ name: a.name, kind: a.label, thumb: a.images[0] }));
+      const files: ReportFile[] = sent.map((a) => ({ name: a.name, kind: a.label, images: a.images }));
       const model = st ? `${st.family} ${st.quant}${st.multimodal ? "" : " (text-only)"}` : "MedGemma";
-      answers.set(out, { question: text, answer: acc, files, model });
+      answers.set(out, { question: text, answer: acc, files, model, mode }); buildMenus();
       const bar = document.createElement("div"); bar.className = "actions";
       bar.innerHTML = `<button>📄 Download report (PDF)</button><button class="copy">Copy</button>${speed ? `<span class="speed">${esc(speed)}</span>` : ""}`;
       const [bReport, bCopy] = bar.querySelectorAll("button");
@@ -267,7 +363,7 @@ $("case-save").onclick = async () => {
     const b64 = await buildReportPdf({
       caseInfo: { patientName: $<HTMLInputElement>("c-name").value, patientId: $<HTMLInputElement>("c-id").value, ageSex: $<HTMLInputElement>("c-age").value,
         clinician: $<HTMLInputElement>("c-doc").value, notes: $<HTMLTextAreaElement>("c-notes").value },
-      question: rec.question, answer: rec.answer, files: rec.files, model: rec.model, when: new Date(),
+      question: rec.question, answer: rec.answer, files: rec.files, model: rec.model, when: new Date(), mode: rec.mode,
     });
     const stamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, "");
     const saved = await invoke<string | null>("save_report", { filename: `MedicalReport_${stamp}.pdf`, dataB64: b64 });
@@ -286,10 +382,10 @@ $("messages").addEventListener("click", (e) => {
 });
 $("lightbox").onclick = () => ($("lightbox").hidden = true);
 let caseEpoch = 0;                                         // incremented by "New case"; an answer still streaming from the old case is discarded
-$("newcase").onclick = () => {
+function newCase() {
   caseEpoch++; abort?.abort(); history.length = 0; atts = []; renderChips(); answers.clear();
-  $("messages").innerHTML = emptyHTML; $("live").textContent = ""; input.value = ""; input.style.height = "auto"; updateSend();
-};
+  $("messages").innerHTML = emptyHTML; $("live").textContent = ""; input.value = ""; input.style.height = "auto"; updateSend(); buildMenus();
+}
 function applyTheme(t: string | null) { if (t) document.documentElement.dataset.theme = t; else delete document.documentElement.dataset.theme; }
 try { applyTheme(localStorage.getItem("mg-theme")); } catch { /* storage unavailable: follow the system theme */ }
 $("theme").onclick = () => {
@@ -299,5 +395,6 @@ $("theme").onclick = () => {
 };
 
 await listen<Status>("status", (e) => render(e.payload));
+await listen<UpdateInfo>("update", (e) => showUpdateBar(e.payload));
 render(await invoke<Status>("get_status"));   // state may already have been published before the UI loaded
 renderChips();

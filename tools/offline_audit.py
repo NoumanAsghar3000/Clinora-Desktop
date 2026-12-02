@@ -26,8 +26,20 @@ if re.search(r"https?://(?!ipc\.localhost)", csp): bad.append("CSP references an
 iss = (root / "installer/medgemma.iss").read_text()
 for pat in (r"\bDownloadTemporaryFile\b", r"\bInitializeWizard\b.*http", r"https?://"):
     if re.search(pat, iss.replace("{F3017226", "")): bad.append(f"installer script matches /{pat}/")
-rs = "".join(p.read_text(errors="ignore") for p in (root / "src-tauri/src").rglob("*.rs"))
-if re.search(r'https?://(?!127\.0\.0\.1|ipc\.localhost)', rs): bad.append("Rust shell contains an external URL")
+# The ONLY outgoing network code is src-tauri/src/update.rs (the "new version" notice): it may mention exactly the GitHub hosts below, and nothing else
+# in the shell may contain an external URL or use the HTTP client.
+ALLOWED_UPDATE_HOSTS = {"github.com", "api.github.com"}
+for p in sorted((root / "src-tauri/src").rglob("*.rs")):
+    t = p.read_text(errors="ignore"); rel = p.relative_to(root)
+    if p.name == "update.rs":
+        extra = {h for h in re.findall(r"https?://([A-Za-z0-9.-]+)", t.split("#[cfg(test)]")[0])}   # the unit tests deliberately contain hostile URLs
+        extra = extra - ALLOWED_UPDATE_HOSTS - {"127.0.0.1", "ipc.localhost"}
+        if extra: bad.append(f"{rel} contacts hosts other than GitHub: {sorted(extra)}")
+        info.append("update.rs is the only network code; hosts: " + ", ".join(sorted(ALLOWED_UPDATE_HOSTS)))
+    else:
+        if re.search(r'https?://(?!127\.0\.0\.1|ipc\.localhost)', t): bad.append(f"{rel} contains an external URL")
+        if re.search(r"\bureq::|\breqwest::|\bhyper::|\bTcpStream::connect\b", t) and p.name != "main.rs": bad.append(f"{rel} uses a network client")
+    if p.name == "main.rs" and re.search(r"\bureq::|\breqwest::", t): bad.append(f"{rel} uses an HTTP client outside update.rs")
 print("\n".join(info))
 if bad: print("OFFLINE AUDIT FAILED:\n - " + "\n - ".join(bad)); sys.exit(1)
-print("OFFLINE AUDIT PASSED: no external resources, CDNs, fonts, downloads or network hosts in UI, CSP, installer or shell.")
+print("OFFLINE AUDIT PASSED: no external resources, CDNs, fonts or downloads in UI, CSP or installer; the shell's only network code is the GitHub release check (update.rs).")

@@ -73,16 +73,87 @@ pub fn detect() -> Hardware {
     hw
 }
 
-/// Non-Windows stub so the selection logic can be unit-tested on Linux CI/dev boxes.
+/// Linux (and other Unix): RAM from /proc/meminfo, GPU from the Vulkan loader + the VRAM size the driver reports.
+/// MemTotal is what the kernel can use (a "16 GB" PC reports ~15.5 GiB, a "64 GB" PC ~62.5 GiB), so it is rounded UP to the installed size
+/// (to the nearest standard memory size), like Windows' GetPhysicallyInstalledSystemMemory; otherwise a 64 GB machine could never satisfy a 64 GB requirement.
 #[cfg(not(windows))]
 pub fn detect() -> Hardware {
     let mut hw = Hardware::default();
     if let Ok(s) = std::fs::read_to_string("/proc/meminfo") {
-        for l in s.lines() {
-            let kb = |l: &str| l.split_whitespace().nth(1).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) * 1024;
-            if l.starts_with("MemTotal:") { hw.total_ram = kb(l); }
-            if l.starts_with("MemAvailable:") { hw.free_ram = kb(l); }
+        let (t, a) = parse_meminfo(&s); hw.total_ram = installed_from_memtotal(t); hw.free_ram = a;
+    }
+    hw.vulkan_loader = vulkan_loader_present();
+    let (name, vram) = linux_gpu();
+    hw.gpu_name = name; hw.vram = vram;
+    hw.gpu_ok = hw.vulkan_loader && hw.vram >= MIN_VRAM;
+    hw
+}
+
+/// (MemTotal, MemAvailable) in bytes.
+pub fn parse_meminfo(s: &str) -> (u64, u64) {
+    let (mut t, mut a) = (0, 0);
+    for l in s.lines() {
+        let kb = |l: &str| l.split_whitespace().nth(1).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0).saturating_mul(1024);
+        if l.starts_with("MemTotal:") { t = kb(l); }
+        if l.starts_with("MemAvailable:") { a = kb(l); }
+    }
+    (t, a)
+}
+pub fn installed_from_memtotal(total: u64) -> u64 {
+    // Typical module combinations. A machine reports 90-99 % of its installed size as MemTotal: pick the largest size that
+    // the reported total is still at least 90 % of (62 GiB -> 64, 94 GiB -> 96, 15.4 GiB -> 16, 46 GiB -> 48).
+    const SIZES: [u64; 22] = [2, 3, 4, 6, 8, 10, 12, 16, 20, 24, 32, 40, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024];
+    if total == 0 { return 0; }
+    let gib = total as f64 / GIB as f64;
+    SIZES.iter().rev().find(|n| gib >= **n as f64 * 0.9).map(|n| (*n * GIB).max(total)).unwrap_or(total)
+}
+
+#[cfg(not(windows))]
+fn vulkan_loader_present() -> bool {
+    ["/usr/lib/x86_64-linux-gnu", "/usr/lib64", "/usr/lib", "/lib/x86_64-linux-gnu", "/lib64", "/usr/lib/aarch64-linux-gnu", "/usr/local/lib"]
+        .iter().any(|d| std::path::Path::new(d).join("libvulkan.so.1").exists())
+}
+
+/// Best GPU by dedicated video memory: AMD/Intel report it in sysfs, NVIDIA through `nvidia-smi`. Integrated GPUs share system RAM
+/// (tiny dedicated size) and therefore fail the 2 GB rule, exactly as on Windows.
+#[cfg(not(windows))]
+fn linux_gpu() -> (String, u64) {
+    let mut best: (String, u64) = (String::new(), 0);
+    if let Ok(rd) = std::fs::read_dir("/sys/class/drm") {
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            if !n.starts_with("card") || n.contains('-') { continue; }
+            let dev = e.path().join("device");
+            let v = std::fs::read_to_string(dev.join("mem_info_vram_total")).ok().and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0);
+            if v > best.1 { best = (std::fs::read_to_string(dev.join("product_name")).map(|s| s.trim().to_string()).unwrap_or_else(|_| "GPU".into()), v); }
         }
     }
-    hw
+    if let Ok(o) = std::process::Command::new("nvidia-smi").args(["--query-gpu=name,memory.total", "--format=csv,noheader,nounits"])
+        .stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output() {
+        if o.status.success() { if let Some((n, v)) = parse_nvidia_smi(&String::from_utf8_lossy(&o.stdout)) { if v > best.1 { best = (n, v); } } }
+    }
+    best
+}
+
+/// "NVIDIA GeForce RTX 4090, 24564" (MiB) per line -> the card with the most memory.
+pub fn parse_nvidia_smi(out: &str) -> Option<(String, u64)> {
+    out.lines().filter_map(|l| { let (n, m) = l.rsplit_once(',')?; Some((n.trim().to_string(), m.trim().parse::<u64>().ok()?.checked_mul(1024 * 1024)?)) }).max_by_key(|x| x.1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn meminfo_is_parsed_and_rounded_up_to_the_installed_size() {
+        let (t, a) = parse_meminfo("MemTotal:       65011684 kB\nMemFree: 1 kB\nMemAvailable:   50000000 kB\n");
+        assert_eq!(a, 50_000_000 * 1024); assert_eq!(installed_from_memtotal(t) / GIB, 64, "a 64 GB machine reports ~62 GiB");
+        assert_eq!(installed_from_memtotal(16 * GIB - 600 * 1024 * 1024) / GIB, 16);
+        assert_eq!(installed_from_memtotal(0), 0);
+        assert_eq!(installed_from_memtotal(46 * GIB) / GIB, 48); assert_eq!(installed_from_memtotal(94 * GIB) / GIB, 96); assert_eq!(installed_from_memtotal(31 * GIB) / GIB, 32);
+        assert_eq!(installed_from_memtotal(55 * GIB) / GIB, 55, "no standard size within 10 %: unchanged (>= 90 % of 64 is 57.6)");
+    }
+    #[test] fn nvidia_smi_output_is_parsed() {
+        let (n, v) = parse_nvidia_smi("NVIDIA GeForce RTX 3060, 12288\nNVIDIA GeForce GT 1030, 2048\n").unwrap();
+        assert_eq!((n.as_str(), v), ("NVIDIA GeForce RTX 3060", 12288 * 1024 * 1024));
+        assert!(parse_nvidia_smi("").is_none() && parse_nvidia_smi("garbage").is_none() && parse_nvidia_smi("x, y").is_none());
+    }
 }

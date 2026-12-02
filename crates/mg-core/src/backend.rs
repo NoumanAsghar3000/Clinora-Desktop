@@ -1,6 +1,7 @@
 //! Spawns and supervises the local inference server (llama.cpp `llama-server`).
 //! The UI never blocks on this: callers run `prepare`/`launch`/`wait_ready` on a worker thread.
-use crate::{bench, config::Config, hw::Hardware, plan::Bandwidth, select::*, HEADROOM, MIN_TOTAL_RAM};
+use crate::{config::Config, hw::Hardware, requirements::*, select::*, MIN_TOTAL_RAM};
+use serde::Serialize;
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
@@ -16,7 +17,10 @@ use std::{
 pub enum Prep {
     /// Model folder missing / moved / deleted / contains no MedGemma files -> show re-link dialog.
     NeedFolder(String),
-    /// Anything else (too little RAM, missing engine files ...).
+    /// The pick cannot be loaded here (memory requirement not met, processor not available, variant not in the folder). Shown as a RED WARNING; the
+    /// window stays usable so the user can choose something else.
+    Blocked(String),
+    /// Anything else (less than 4 GB RAM, ...).
     Error(String),
 }
 
@@ -33,66 +37,70 @@ pub fn server_exe(exe_dir: &Path, c: Compute) -> PathBuf {
     backend_dir(exe_dir, c).join(if cfg!(windows) { "llama-server.exe" } else { "llama-server" })
 }
 
-/// Validate the saved folder and decide which model + compute path to use *right now*.
-/// Measures RAM and drive bandwidth (about a second) so the planner works from real numbers.
-pub fn prepare(cfg: &Config, hw: &Hardware, exe_dir: &Path) -> Result<(Plan, Compute, String), Prep> {
-    prepare_with(cfg, hw, exe_dir, probe_bandwidth(cfg))
+/// Why a user pick cannot be loaded right now (shown as a red warning; the Model menu stays usable so another pick can be made).
+pub fn processor_warning(c: Compute) -> &'static str { if c == Compute::Gpu { GPU_UNAVAILABLE } else { CPU_UNAVAILABLE } }
+
+/// Is the processor usable on this computer? CPU needs the CPU engine; GPU needs a Vulkan GPU with >= 2 GB VRAM AND the GPU engine.
+pub fn processor_available(c: Compute, hw: &Hardware, engine_root: &Path) -> bool {
+    match c { Compute::Cpu => server_exe(engine_root, Compute::Cpu).is_file(), Compute::Gpu => hw.gpu_ok && server_exe(engine_root, Compute::Gpu).is_file() }
 }
 
-/// Measure RAM and drive bandwidth (the drive that holds the model folder). Call it BEFORE a model is loaded and keep the result:
-/// measuring again later, while the model occupies memory and the CPU, gives numbers that mislead the speed estimates.
-pub fn probe_bandwidth(cfg: &Config) -> Bandwidth {
-    let probe_file = scan(&cfg.model_path()).ok().and_then(|inv| inv.files.iter().filter(|f| !f.is_mmproj).max_by_key(|f| f.size).map(|f| f.path.clone()));
-    bench::measure(probe_file.as_deref())
+/// What the user asked for: the saved pick, else the first variant present in the folder (fixed order, never by RAM).
+pub fn selected_choice(cfg: &Config, inv: &Inventory) -> Option<(Family, Precision)> {
+    match (Family::parse(&cfg.model), Precision::parse(&cfg.quant)) {
+        (Some(f), Some(p)) => Some((f, p)),
+        (Some(f), None) => Some((f, Precision::Bit8)),
+        (None, Some(p)) => Some((Family::G4, p)),
+        (None, None) => default_choice(inv),
+    }
 }
 
-pub fn prepare_with(cfg: &Config, hw: &Hardware, exe_dir: &Path, bw: Bandwidth) -> Result<(Plan, Compute, String), Prep> {
+/// One row of the Model menu: a choice, its memory requirement and whether this computer / this folder can do it.
+#[derive(Debug, Clone, Serialize)]
+pub struct OptionInfo { pub model: String, pub quant: String, pub label: String, pub required_gb: u64, pub memory_ok: bool, pub installed: bool, pub file: String, pub multimodal: bool }
+
+pub fn options(inv: Option<&Inventory>, hw: &Hardware) -> Vec<OptionInfo> {
+    ALL_CHOICES.iter().map(|(f, p)| {
+        let plan = inv.and_then(|i| find(i, *f, *p));
+        OptionInfo { model: f.id().into(), quant: p.id().into(), label: choice_label(*f, *p), required_gb: required_gb(*f, *p), memory_ok: memory_ok(*f, *p, hw),
+            installed: plan.is_some(), file: plan.as_ref().and_then(|x| x.model.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), multimodal: plan.map(|x| x.multimodal).unwrap_or(false) }
+    }).collect()
+}
+
+/// Validate the saved folder and the user's pick and decide what to load *right now*. Nothing here depends on free RAM: the only memory rule is the
+/// fixed requirement table (installed RAM), and a pick that fails it is refused with a red warning instead of being replaced by another one.
+pub fn prepare_with(cfg: &Config, hw: &Hardware, engine_root: &Path) -> Result<(Plan, Compute, String), Prep> {
     if hw.total_ram < MIN_TOTAL_RAM {
         return Err(Prep::Error("This computer has less than 4 GB of installed RAM, which is below the minimum requirement.".into()));
     }
     let dir = cfg.model_path();
-    if cfg.model_dir.trim().is_empty() || !dir.is_dir() {
-        return Err(Prep::NeedFolder(MSG_NOT_FOUND.into()));
-    }
+    if cfg.model_dir.trim().is_empty() || !dir.is_dir() { return Err(Prep::NeedFolder(MSG_NOT_FOUND.into())); }
     let inv = scan(&dir).map_err(|_| Prep::NeedFolder(MSG_NOT_FOUND.into()))?;
-    if !inv.files.iter().any(|f| !f.is_mmproj) {
-        return Err(Prep::NeedFolder(MSG_NOT_FOUND.into()));
-    }
+    if !inv.files.iter().any(|f| !f.is_mmproj) { return Err(Prep::NeedFolder(MSG_NOT_FOUND.into())); }
+    let Some((fam, prec)) = selected_choice(cfg, &inv) else { return Err(Prep::NeedFolder(format!("{MSG_NOT_FOUND}. {}", explain_empty(&inv)))); };
 
-    let mut note = String::new();
-    let mut compute = Compute::parse(&cfg.compute);
-    if compute == Compute::Gpu {
-        if !hw.gpu_ok { compute = Compute::Cpu; note = "GPU not available - using CPU.".into(); }
-        else if !server_exe(exe_dir, Compute::Gpu).is_file() { compute = Compute::Cpu; note = "GPU engine not installed - using CPU.".into(); }
+    let compute = Compute::parse(&cfg.compute);
+    if !processor_available(compute, hw, engine_root) { return Err(Prep::Blocked(processor_warning(compute).into())); }
+    if let Some(w) = memory_warning(fam, prec, hw) { return Err(Prep::Blocked(w)); }
+    match find(&inv, fam, prec) {
+        Some(p) => Ok((p, compute, String::new())),
+        None => Err(Prep::Blocked(format!("{} was not found in the model folder. Choose another variant in the Model menu or select another model folder (File 8-bit / 16-bit files of the right family are needed; 27B also needs its own mmproj file).", choice_label(fam, prec)))),
     }
-    let mc = Machine { budget: hw.free_ram.saturating_sub(HEADROOM), compute, vram: hw.vram, bw };
-    if !cfg.forced_model.is_empty() {
-        if let Some(p) = plan_for(&inv, &cfg.forced_model, &mc) { return Ok((p, compute, note)); }
-    }
-    match choose(&inv, &mc) {
-        Ok(p) => Ok((p, compute, note)),
-        Err(SelectError::NoModels(m)) => Err(Prep::NeedFolder(format!("{MSG_NOT_FOUND}. {m}"))),
-        Err(e @ SelectError::TooSlow { .. }) => Err(Prep::Error(e.to_string())),
-    }
-}
-
-/// All installed variants with estimates for the in-app selector; second value = file the automatic policy would pick.
-pub fn list_variants(cfg: &Config, hw: &Hardware, exe_dir: &Path) -> Result<(Vec<Plan>, Option<String>), String> {
-    list_variants_with(cfg, hw, exe_dir, probe_bandwidth(cfg))
-}
-
-/// Same, with hardware and bandwidth measured earlier (before the current model was loaded).
-pub fn list_variants_with(cfg: &Config, hw: &Hardware, exe_dir: &Path, bw: Bandwidth) -> Result<(Vec<Plan>, Option<String>), String> {
-    let dir = cfg.model_path();
-    let inv = scan(&dir).map_err(|e| e.to_string())?;
-    let mut compute = Compute::parse(&cfg.compute);
-    if compute == Compute::Gpu && (!hw.gpu_ok || !server_exe(exe_dir, Compute::Gpu).is_file()) { compute = Compute::Cpu; }
-    let mc = Machine { budget: hw.free_ram.saturating_sub(HEADROOM), compute, vram: hw.vram, bw };
-    let auto = choose(&inv, &mc).ok().and_then(|p| p.model.file_name().map(|n| n.to_string_lossy().to_string()));
-    Ok((variants(&inv, &mc), auto))
 }
 
 pub struct Launched { pub child: Child, pub port: u16 }
+
+/// Where the per-session key file lives: next to the engine's log (the app's own log folder, which belongs to the current user).
+pub fn key_file_path(log: &Path) -> PathBuf { log.with_file_name("session.key") }
+
+/// Create `p` readable by the owner only (0600 on Unix; on Windows the file inherits the current user's profile ACL) and write `data`.
+pub fn write_private(p: &Path, data: &[u8]) -> std::io::Result<()> {
+    if let Some(d) = p.parent() { std::fs::create_dir_all(d)?; }
+    let _ = std::fs::remove_file(p);
+    let mut o = std::fs::OpenOptions::new(); o.write(true).create_new(true);
+    #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; o.mode(0o600); }
+    let mut f = o.open(p)?; f.write_all(data)
+}
 
 /// "Colibri-style" memory behaviour comes from llama.cpp's own mechanisms (see README section 4):
 ///  * weights stay on disk/USB and are memory-mapped (mmap is llama.cpp's default; we never pass --no-mmap or --mlock),
@@ -108,13 +116,18 @@ pub fn launch(plan: &Plan, compute: Compute, exe_dir: &Path, log: &Path, token: 
     if !exe.is_file() { return Err(format!("Inference engine missing: {}", exe.display())); }
     let port = TcpListener::bind(("127.0.0.1", 0)).map_err(|e| e.to_string())?.local_addr().map_err(|e| e.to_string())?.port();
     if let Some(d) = log.parent() { let _ = std::fs::create_dir_all(d); }
+    // The session key goes to the engine through a private file, NOT on the command line: any local user can read another process's
+    // command line (ps / Task Manager / /proc), and the key is what guards the engine's port.
+    let key_file = key_file_path(log);
+    write_private(&key_file, token.as_bytes()).map_err(|e| format!("Could not create the session key file: {e}"))?;
     let out = File::create(log).map_err(|e| format!("log: {e}"))?;
     let err = out.try_clone().map_err(|e| e.to_string())?;
 
     let mut cmd = Command::new(&exe);
     cmd.current_dir(exe.parent().unwrap())
         .arg("-m").arg(&plan.model)
-        .args(["--host", "127.0.0.1", "--port", &port.to_string(), "--api-key", token])
+        .args(["--host", "127.0.0.1", "--port", &port.to_string()])
+        .arg("--api-key-file").arg(&key_file)
         .args(["-c", &plan.ctx.to_string()])
         .args(["-np", "1"])               // ONE slot: otherwise llama-server splits the context across 4 slots
         // GPU: `auto` lets llama.cpp's own --fit use the REAL free VRAM; CPU: nothing offloaded
@@ -125,7 +138,7 @@ pub fn launch(plan: &Plan, compute: Compute, exe_dir: &Path, log: &Path, token: 
     if optional { cmd.args(["--no-warmup", "--cache-ram", "0", "--offline"]); }
     #[cfg(windows)]
     { use std::os::windows::process::CommandExt; cmd.creation_flags(0x0800_0000); } // CREATE_NO_WINDOW
-    let child = cmd.spawn().map_err(|e| format!("Could not start inference engine: {e}"))?;
+    let child = match cmd.spawn() { Ok(c) => c, Err(e) => { let _ = std::fs::remove_file(&key_file); return Err(format!("Could not start inference engine: {e}")); } };
     kill_with_parent(&child);
     Ok(Launched { child, port })
 }
@@ -173,6 +186,11 @@ pub fn wait_ready(child: &mut Child, port: u16, cancel: &AtomicBool, timeout: Du
 /// Launch + wait until the model is loaded. Retries once without the optional tuning flags if the
 /// engine exits immediately complaining about an unknown/invalid argument (different llama.cpp version).
 pub fn start_ready(plan: &Plan, compute: Compute, exe_dir: &Path, log: &Path, token: &str, cancel: &AtomicBool, timeout: Duration) -> Result<Launched, String> {
+    let r = start_ready_inner(plan, compute, exe_dir, log, token, cancel, timeout);
+    let _ = std::fs::remove_file(key_file_path(log));   // the engine has read the key at start-up: do not leave it on disk
+    r
+}
+fn start_ready_inner(plan: &Plan, compute: Compute, exe_dir: &Path, log: &Path, token: &str, cancel: &AtomicBool, timeout: Duration) -> Result<Launched, String> {
     for optional in [true, false] {
         let mut l = launch(plan, compute, exe_dir, log, token, optional)?;
         match wait_ready(&mut l.child, l.port, cancel, timeout, log) {
@@ -242,22 +260,29 @@ mod tests {
 
     use super::*;
     use crate::GIB;
-    fn hw(free_gb: u64) -> Hardware { Hardware { total_ram: 16 * GIB, free_ram: free_gb * GIB, ..Default::default() } }
+    fn hw(total_gb: u64) -> Hardware { Hardware { total_ram: total_gb * GIB, free_ram: total_gb * GIB, ..Default::default() } }
 
     #[test] fn missing_folder_triggers_relink() {
         let cfg = Config { compute: "cpu".into(), model_dir: "/definitely/not/here".into(), ..Default::default() };
-        assert_eq!(prepare_with(&cfg, &hw(8), Path::new("."), Bandwidth::conservative()).unwrap_err(), Prep::NeedFolder(MSG_NOT_FOUND.into()));
-        let empty = Config::default();
-        assert!(matches!(prepare_with(&empty, &hw(8), Path::new("."), Bandwidth::conservative()), Err(Prep::NeedFolder(_))));
+        assert_eq!(prepare_with(&cfg, &hw(16), Path::new(".")).unwrap_err(), Prep::NeedFolder(MSG_NOT_FOUND.into()));
+        assert!(matches!(prepare_with(&Config::default(), &hw(16), Path::new(".")), Err(Prep::NeedFolder(_))));
     }
     #[test] fn folder_with_no_gguf_triggers_relink() {
         let d = std::env::temp_dir().join("mg_test_empty"); std::fs::create_dir_all(&d).unwrap();
         let cfg = Config { compute: "cpu".into(), model_dir: d.display().to_string(), ..Default::default() };
-        assert!(matches!(prepare_with(&cfg, &hw(8), Path::new("."), Bandwidth::conservative()), Err(Prep::NeedFolder(_))));
+        assert!(matches!(prepare_with(&cfg, &hw(16), Path::new(".")), Err(Prep::NeedFolder(_))));
     }
     #[test] fn under_4gb_is_refused() {
         let h = Hardware { total_ram: 3 * GIB, free_ram: 2 * GIB, ..Default::default() };
-        assert!(matches!(prepare_with(&Config::default(), &h, Path::new("."), Bandwidth::conservative()), Err(Prep::Error(_))));
+        assert!(matches!(prepare_with(&Config::default(), &h, Path::new(".")), Err(Prep::Error(_))));
+    }
+    #[test] fn the_session_key_file_is_private_and_holds_the_key() {
+        let d = std::env::temp_dir().join(format!("mg_key_{}", std::process::id())); let _ = std::fs::remove_dir_all(&d);
+        let p = key_file_path(&d.join("backend.log")); write_private(&p, b"abc123").unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"abc123");
+        #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600); }
+        write_private(&p, b"def").unwrap(); assert_eq!(std::fs::read(&p).unwrap(), b"def");   // an old file is replaced, never appended to
+        let _ = std::fs::remove_dir_all(&d);
     }
     #[test] fn health_probe_parses_status() {
         let l = TcpListener::bind("127.0.0.1:0").unwrap(); let port = l.local_addr().unwrap().port();

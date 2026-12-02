@@ -40,7 +40,8 @@ let app, appExited = false, appExitCode = null, attemptNo = 0;
 function launch(attempt) {
   attemptNo = attempt; appExited = false; appExitCode = null;
   const args = buildBrowserArgs(PORT);
-  const env = { ...process.env, MG_TEST_PICK_FOLDER: GOOD_MODELS, MG_TEST_SAVE_PATH: PDF_OUT, WEBVIEW2_USER_DATA_FOLDER: udf(attempt),
+  // MG_TEST_MEMORY_GB: the tiny test model counts as 4B 16-bit, which needs 24 GB, and the hosted runner has 16 GB
+  const env = { ...process.env, MG_TEST_PICK_FOLDER: GOOD_MODELS, MG_TEST_SAVE_PATH: PDF_OUT, MG_TEST_MEMORY_GB: "64", WEBVIEW2_USER_DATA_FOLDER: udf(attempt),
     MG_TEST_BROWSER_ARGS: args, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: args };
   const logFd = openSync(APP_LOG, attempt > 1 ? "a" : "w");   // keep the app's stdout/stderr: it was thrown away before, which made failures undiagnosable
   console.log(`--- launching the app (attempt ${attempt}, debug port ${PORT}, user-data ${udf(attempt)})`);

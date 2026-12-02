@@ -9,25 +9,25 @@
   <div id="app">
     <header>
       <div class="brand"><span class="logo" aria-hidden="true">+</span><span>Clinora <small>Clinical Assistant</small></span></div>
+      <nav id="menubar" class="menubar" role="menubar" aria-label="Application menu">
+        <div class="mb"><button class="mb-btn" data-menu="file" role="menuitem" aria-haspopup="true" aria-expanded="false">File</button><div class="dd" id="dd-file" role="menu" hidden></div></div>
+        <div class="mb"><button class="mb-btn" data-menu="model" role="menuitem" aria-haspopup="true" aria-expanded="false">Model</button><div class="dd" id="dd-model" role="menu" hidden></div></div>
+        <div class="mb"><button class="mb-btn" data-menu="help" role="menuitem" aria-haspopup="true" aria-expanded="false">Help</button><div class="dd" id="dd-help" role="menu" hidden></div></div>
+      </nav>
       <div class="hdr-right">
-        <span class="pill offline" title="No network access: everything runs on this computer"><svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M12 2a5 5 0 0 0-5 5v3H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8a2 2 0 0 0-2-2h-1V7a5 5 0 0 0-5-5zm-3 8V7a3 3 0 0 1 6 0v3H9z"/></svg> Offline &middot; private</span>
-        <select id="variant" class="mem" title="Model variant (27B 8-bit / smaller quantizations / 4B) with estimated speed on this PC" aria-label="Model variant"></select>
-        <select id="compute" class="mem" title="Processor that runs the model: CPU or GPU (GPU needs a Vulkan-capable graphics card with at least 2 GB of video memory)" aria-label="Processor">
-          <option value="cpu">CPU</option>
-          <option value="gpu">GPU</option>
-        </select>
+        <span class="pill offline" title="Everything runs on this computer. The only network request the app can make is the optional update check (Help > Check for Updates)."><svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M12 2a5 5 0 0 0-5 5v3H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8a2 2 0 0 0-2-2h-1V7a5 5 0 0 0-5-5zm-3 8V7a3 3 0 0 1 6 0v3H9z"/></svg> Offline &middot; private</span>
         <select id="mem" class="mem" title="Memory mode: when the model is unloaded from RAM" aria-label="Memory mode">
           <option value="9999">Keep model loaded</option>
           <option value="5">Free RAM after 5 min idle</option>
           <option value="0">Free RAM after every answer</option>
         </select>
         <button id="theme" class="icon-sm" title="Switch light / dark theme" aria-label="Switch theme">&#9680;</button>
-        <button id="newcase" class="ghost-sm" title="Clear the conversation and all attachments (new patient)">New case</button>
         <div id="badge" class="badge">starting&hellip;</div>
       </div>
     </header>
 
-    <div id="warn" class="warn" hidden></div>
+    <div id="update" class="update" hidden></div>
+    <div id="warn" class="warn" role="alert" hidden></div>
 
     <main id="messages" aria-live="polite">
       <div class="empty" id="empty">
@@ -60,7 +60,7 @@
       </div>
       <div class="hint"><span id="live" class="speed"></span> Decision support only &mdash; a clinician must verify every finding. Not for direct diagnosis.</div>
       <input id="file" type="file" multiple hidden
-        accept=".pdf,.png,.jpg,.jpeg,.webp,.bmp,.gif,.tif,.tiff,.csv,.docx,.txt,.md,.json,.tsv,image/*,application/pdf" />
+        accept=".pdf,.jpg,.jpeg,.jpe,.jfif,.png,.apng,.bmp,.dib,.gif,.webp,.tif,.tiff,.svg,.heic,.heif,.hif,.avif,.ico,.csv,.docx,.txt,.md,.json,.tsv,image/*,application/pdf" />
     </footer>
   </div>
 
@@ -82,12 +82,11 @@
     </div>
   </div>
 
-  <div id="force" class="overlay" hidden>
-    <div class="dialog">
-      <h2 class="red">Very slow on this computer</h2>
-      <p id="force-text"></p>
-      <p class="muted">The automatic choice avoids this variant. You can still load it (for example to run one case overnight), or go back.</p>
-      <div class="btns"><button id="force-no" class="ghost">Cancel</button><button id="force-yes" class="primary">Load it anyway</button></div>
+  <div id="info" class="overlay" hidden>
+    <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="info-title">
+      <h2 id="info-title"></h2>
+      <div id="info-body"></div>
+      <div class="btns" id="info-btns"></div>
     </div>
   </div>
 

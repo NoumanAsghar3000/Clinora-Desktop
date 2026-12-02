@@ -4,19 +4,33 @@ import type { Att } from "./attachments";
 export interface Turn { role: "user" | "assistant"; text: string }
 type Part = { type: "text"; text: string } | { type: "image_url"; image_url: { url: string } };
 
-const SYSTEM = "You are Clinora, a careful medical AI assistant supporting clinicians and health workers. " +
-  "When the user provides clinical material (images, scanned pages, documents, lab tables) or asks for an assessment, answer using EXACTLY these markdown sections in this order:\n" +
+const BASE = "You are Clinora, a careful medical AI assistant supporting clinicians and health workers. " +
+  "Never invent findings, values or history that are not visible or stated, and say clearly when image quality or missing data limits a conclusion. " +
+  "You are decision support only; the clinician decides.";
+
+/** Radiology image(s) attached: the full structured medical report. */
+const REPORT_PROMPT = BASE + " The user attached radiology image(s) (X-ray, CT, MRI, mammogram, ultrasound or similar). " +
+  "Answer using EXACTLY these markdown sections in this order:\n" +
   "## Findings\n(bullet list of objective observations; name each source image/file; give measurements/values when visible)\n" +
   "## Impression\n(numbered, most likely diagnosis first, with a confidence note and key differentials)\n" +
   "## Recommendations\n(bullets: further tests, treatment considerations, urgency / red flags)\n" +
-  "Describe what you actually see before interpreting it, never invent findings that are not visible or stated, and say clearly when image quality or missing data limits the conclusion. " +
-  "For ordinary questions without clinical material, answer normally. You are decision support only; the clinician decides.";
+  "Describe what you actually see before interpreting it. If other documents or the user's text give clinical context, use it in the report.";
+
+/** Everything else (text only, documents only, text + documents): a normal direct answer, NEVER a report. */
+const PLAIN_PROMPT = BASE + " No radiology image was attached, so do NOT write a medical report: do not use the headings Findings, Impression or Recommendations, " +
+  "and do not use a report layout. Answer the question directly and conversationally in plain language (short paragraphs, or a simple list only where it really helps), " +
+  "based on the user's text and on the data in any attached documents (PDF, DOCX, CSV, notes). If page images of a document are included, read them as document pages " +
+  "(they are not radiology images). Quote the relevant values from the documents when you use them.";
+
+import type { AnswerMode } from "./mode";
+export type { AnswerMode };
+export const systemPrompt = (mode: AnswerMode) => (mode === "report" ? REPORT_PROMPT : PLAIN_PROMPT);
 
 /** File names come from outside: keep them to one printable line so a name cannot fake extra prompt structure. */
 const promptName = (n: string) => n.replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, " ").replace(/-{3,}/g, "-").trim().slice(0, 120);
 
 /** Build the OpenAI-style message list. Older turns are text-only and trimmed to fit the context window. */
-export function buildMessages(history: Turn[], text: string, atts: Att[], ctx: number) {
+export function buildMessages(history: Turn[], text: string, atts: Att[], ctx: number, mode: AnswerMode = "plain") {
   const nImg = atts.reduce((n, a) => n + a.images.length, 0);
   const reserveTokens = 1800 + nImg * 300;               // reply + images + system prompt
   const charBudget = Math.max(2000, (ctx - reserveTokens) * 3);
@@ -40,7 +54,7 @@ export function buildMessages(history: Turn[], text: string, atts: Att[], ctx: n
   // The model's chat template requires user/assistant turns to alternate and to START with a user turn. Trimming from the oldest side can
   // leave an assistant turn first, and the server then answers HTTP 500 ("Conversation roles must alternate"): drop such a leading turn.
   while (past.length && past[0].role !== "user") past.shift();
-  return [{ role: "system", content: SYSTEM }, ...past, { role: "user", content: nImg ? parts : firstText }];
+  return [{ role: "system", content: systemPrompt(mode) }, ...past, { role: "user", content: nImg ? parts : firstText }];
 }
 
 /** The request goes webview -> Rust -> loopback server. No CORS, and the server key never touches page JS. */
