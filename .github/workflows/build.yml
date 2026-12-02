@@ -47,13 +47,14 @@ jobs:
           echo "MG_REAL_LLAMA_DIR=$(dirname "$(find "$RUNNER_TEMP/llama" -name llama-server -type f | head -1)")" >> "$GITHUB_ENV"
           echo "MG_TINY_GGUF=$RUNNER_TEMP/tiny.gguf" >> "$GITHUB_ENV"
 
-      # includes tests/selfmodels.rs: self-trained 27B/4B (8-bit + 16-bit) detected by GGUF content, independence of the two
-      # families, 8-bit preference, and the GPU planning path through the real prepare_with (sparse multi-GB files, Linux only)
-      - name: Rust unit + integration tests (planner, selection, self-trained 27B/4B, GPU planning, supervisor, REAL llama-server end-to-end)
+      # includes tests/selfmodels.rs: self-trained 27B/4B (8-bit + 16-bit) detected by GGUF content, the explicit 4B/27B x 8-bit/16-bit selection,
+      # the fixed memory-requirement table (12 / 24 / 64 / 96 GB) and the CPU/GPU availability messages through the real prepare_with
+      - name: Rust unit + integration tests (requirements table, selection, self-trained 27B/4B, CPU/GPU messages, session key file, supervisor, REAL llama-server end-to-end)
         run: cargo test -p mg-core -- --test-threads=1 --nocapture
 
-      # npm test = tsx --test src/*.test.ts: report parsing, CSV summary, real PDF generation, camera helpers (src/camera.test.ts)
-      - name: TypeScript tests (report parsing, CSV summary, real PDF generation, camera helpers)
+      # npm test = tsx --test src/*.test.ts: output-mode rules, radiology heuristic, image formats (HEIC / AVIF / TIFF decoders), report parsing,
+      # CSV summary, real PDF generation with question + images, camera helpers
+      - name: TypeScript tests (output rules, radiology detection, image formats, report parsing, PDF with question + images, camera helpers)
         run: |
           npm ci
           npm test
@@ -69,9 +70,21 @@ jobs:
       - name: Artifact checker self-test (proves it rejects bad installers)
         run: python tools/check_artifacts.py --selftest
 
+      # throw-away GPG key, real .deb / .rpm: signs, verifies with a fresh keyring and `rpm -K`, and proves tampering / a wrong passphrase / no key are rejected
+      - name: Linux signing scripts self-test (GPG key generation, rpm + deb + AppImage signing, verification, tamper detection)
+        run: |
+          sudo apt-get update && sudo apt-get install -y rpm gnupg
+          bash tools/test_sign_linux.sh
+
+      - name: Update-check logic (version comparison, release-URL allow-list, asset choice) - needs the GTK/WebKit dev packages to link
+        run: |
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libxdo-dev
+          cargo test -p medgemma-offline
+
   # ---------------------------------------------------------------------------------------------
   # Real browser engine (Firefox, preinstalled on the runner) drives the BUILT UI against a mocked backend:
-  # re-link dialog, streaming into clinical cards, live tok/s, variant selector, forced-slow warning, report dialog, camera, theme.
+  # re-link dialog, File / Model / Help menus, red memory + CPU/GPU warnings, output rules (plain answer vs structured report), every image format,
+  # PDFs from different producers, update notice, report dialog (PDF with question + images), camera, theme.
   # ---------------------------------------------------------------------------------------------
   ui-browser:
     runs-on: ubuntu-latest
@@ -85,7 +98,7 @@ jobs:
       - run: |
           npm ci
           npm run build
-          pip install selenium
+          pip install selenium pillow pillow-heif reportlab
       - name: Drive the UI in Firefox (headless) and save screenshots
         run: python tools/ui_check.py ui-shots
       - uses: actions/upload-artifact@v6
@@ -94,6 +107,126 @@ jobs:
           name: ui-screenshots
           path: ui-shots
           if-no-files-found: warn
+
+  # ---------------------------------------------------------------------------------------------
+  # Linux: AppImage (universal), .deb (Debian / Ubuntu / Mint / Pop!_OS / Zorin ...), .rpm (Fedora / RHEL / CentOS / Alma / Rocky / openSUSE),
+  # signed with the GPG key from the repository secrets (LINUX_GPG_PRIVATE_KEY + LINUX_GPG_PASSPHRASE, see tools/new_linux_gpg_key.sh),
+  # then installed and started for real.  Built on Ubuntu 22.04 so the packages run on older distributions too (older glibc).
+  # ---------------------------------------------------------------------------------------------
+  linux-packages:
+    needs: [verify-linux, ui-browser]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 75
+    env:
+      GH_TOKEN: ${{ github.token }}
+      LINUX_GPG_PRIVATE_KEY: ${{ secrets.LINUX_GPG_PRIVATE_KEY }}
+      LINUX_GPG_PASSPHRASE: ${{ secrets.LINUX_GPG_PASSPHRASE }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with: { node-version: 20, cache: npm }
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.12" }
+
+      - name: System packages (WebKitGTK build files, rpm tools, virtual display)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential libssl-dev libgtk-3-dev librsvg2-dev libxdo-dev patchelf rpm desktop-file-utils xvfb file gnupg
+
+      - name: Signing key check (repository secrets)
+        run: |
+          if [ -z "$(printf '%s' "$LINUX_GPG_PRIVATE_KEY" | tr -d '[:space:]')" ]; then
+            if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+              echo "::warning::Secrets are not available to this pull request (fork?): building UNSIGNED Linux packages."
+              echo "LINUX_SIGN=0" >> "$GITHUB_ENV"; exit 0
+            fi
+            echo "::error::The LINUX_GPG_PRIVATE_KEY secret is missing or empty (create one with tools/new_linux_gpg_key.sh)."; exit 1
+          fi
+          echo "LINUX_SIGN=1" >> "$GITHUB_ENV"
+
+      - name: Download + stage the llama.cpp Linux engines (CPU and Vulkan GPU)
+        run: |
+          set -e
+          for v in "ubuntu-x64:cpu" "ubuntu-vulkan-x64:vulkan"; do
+            asset="llama-${LLAMA_TAG}-bin-${v%%:*}.tar.gz"; sub="${v##*:}"; ok=0
+            for try in 1 2 3; do gh release download "$LLAMA_TAG" -R ggml-org/llama.cpp -p "$asset" -D dl --clobber && { ok=1; break; }; sleep $((5 * try)); done
+            if [ "$ok" = 1 ]; then python tools/stage_engines_linux.py "dl/$asset" "staging/backend/$sub"
+            elif [ "$sub" = cpu ]; then echo "::error::could not download $asset"; exit 1
+            else echo "::warning::could not download $asset: the packages will have NO GPU engine (the app then reports 'GPU is not available in Current System')"; fi
+          done
+          ls -R staging | head -40
+
+      - name: Build the UI and the three packages (AppImage, deb, rpm)
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+          NO_STRIP: "1"
+        run: |
+          npm ci
+          npx tauri build --bundles appimage,deb,rpm
+          mkdir -p out
+          cp target/release/bundle/appimage/*.AppImage target/release/bundle/deb/*.deb target/release/bundle/rpm/*.rpm out/
+          ls -la out
+
+      - name: "Sign with GPG - rpm embedded signature, detached .asc for every file, SHA256SUMS(.asc), public key + fingerprint"
+        if: env.LINUX_SIGN == '1'
+        run: bash tools/sign_linux.sh out
+
+      - name: Checksums only (unsigned build)
+        if: env.LINUX_SIGN != '1'
+        run: cd out && sha256sum *.AppImage *.deb *.rpm > SHA256SUMS
+
+      - name: Tiny test model
+        run: |
+          pip install gguf numpy
+          python tools/make_tiny_gemma3.py "$RUNNER_TEMP/tiny.gguf"
+          echo "MG_TINY_GGUF=$RUNNER_TEMP/tiny.gguf" >> "$GITHUB_ENV"
+
+      - name: INSTALL the .deb, check its files, START it (engine found, key file, memory + GPU warnings), then REMOVE it
+        run: |
+          sudo apt-get install -y ./out/*.deb
+          test -x /usr/lib/Clinora/backend/cpu/llama-server
+          test -x /usr/bin/medgemma-offline
+          desktop-file-validate /usr/share/applications/*.desktop || true
+          bash tools/linux_smoke.sh medgemma-offline
+          sudo apt-get remove -y clinora
+          test ! -e /usr/lib/Clinora && test ! -e /usr/bin/medgemma-offline
+
+      - name: START the AppImage (same checks, from the mounted image)
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: |
+          chmod +x out/*.AppImage
+          bash tools/linux_smoke.sh "$PWD/$(ls out/*.AppImage | head -1)"
+
+      - name: INSTALL the .rpm on Fedora (real rpm + dnf), verify the signature
+        run: |
+          docker run --rm -v "$PWD/out:/out:ro" -e SIGNED="$LINUX_SIGN" fedora:latest bash -euxo pipefail -c '
+            dnf install -y /out/*.rpm
+            test -x /usr/lib/Clinora/backend/cpu/llama-server
+            rpm -qi clinora | head -5
+            if [ "$SIGNED" = 1 ]; then rpm --import /out/clinora-linux-signing-public.asc; rpm -K /out/*.rpm | tee /dev/stderr | grep -qi "signatures OK\|OK"; fi
+            dnf remove -y clinora
+            test ! -e /usr/lib/Clinora'
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: Clinora-linux-packages
+          path: out/*
+          if-no-files-found: error
+
+      - name: Attach to GitHub release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            out/*.AppImage
+            out/*.deb
+            out/*.rpm
+            out/*.asc
+            out/SHA256SUMS
+            out/FINGERPRINT.txt
 
   # ---------------------------------------------------------------------------------------------
   # Windows: build the real installer and smoke-test it on a real Windows runner
