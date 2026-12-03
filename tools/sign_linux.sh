@@ -40,10 +40,13 @@ for f in "${files[@]}"; do
   case "$f" in
     *.rpm)
       command -v rpmsign >/dev/null || { echo "sign_linux: rpmsign is not installed (package 'rpm')" >&2; exit 1; }
-      rpmsign --addsign \
-        --define "_gpg_path $GNUPGHOME" --define "_gpg_name $FPR" \
-        --define "__gpg_sign_cmd %{__gpg} gpg --batch --no-verbose --no-armor --pinentry-mode loopback --passphrase-file $WORK/pass --no-secmem-warning -u \"%{_gpg_name}\" -sbo %{__signature_filename} --digest-algo sha256 %{__plaintext_filename}" \
-        "$f" >/dev/null ;;
+      # rpm's OWN default signing command is used (no %__gpg_sign_cmd override: its argument layout differs between rpm versions, and a wrong one makes gpg
+      # treat its options as file names). It picks up the key by name and gpg reads batch / loopback / passphrase-file from $GNUPGHOME/gpg.conf (written above).
+      rpmsign --addsign --define "_gpg_path $GNUPGHOME" --define "_gpg_name $FPR" "$f" >/dev/null 2>"$WORK/rpmsign.err" || {
+        # last resort for an rpm that cannot find its default command: spell it out WITHOUT a repeated program name (rpm runs the macro as the full command line)
+        rpmsign --addsign --define "_gpg_path $GNUPGHOME" --define "_gpg_name $FPR" \
+          --define "__gpg_sign_cmd %{__gpg} --batch --no-verbose --no-armor --pinentry-mode loopback --passphrase-file $WORK/pass --no-secmem-warning -u \"%{_gpg_name}\" -sbo %{__signature_filename} --digest-algo sha256 %{__plaintext_filename}" \
+          "$f" >/dev/null || { cat "$WORK/rpmsign.err" >&2; echo "sign_linux: rpmsign failed for $(basename "$f")" >&2; exit 1; }; } ;;
     *.deb)
       if ! command -v debsigs >/dev/null; then echo "sign_linux: debsigs is not installed (package 'debsigs'): $(basename "$f") gets only the detached signature" >&2
       elif ar t "$f" | grep -qE '^(control|data)\.tar\.(zst|xz|bz2)$'; then echo "sign_linux: $(basename "$f") is not gzip-compressed: detached signature only" >&2
