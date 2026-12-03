@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Self-test of tools/new_linux_gpg_key.sh + tools/sign_linux.sh with a throw-away key and tiny real .deb / .rpm / AppImage-like files:
 # signs, verifies (gpg + rpm -K), and proves that a wrong passphrase, a missing key and a tampered file are all rejected.
-# Needs: gnupg, rpm (rpmbuild, rpmsign), dpkg-deb.
+# Needs: gnupg, rpm (rpmbuild, rpmsign), dpkg-deb, debsigs, binutils.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"; T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT; cd "$T"
 fail() { echo "FAIL: $*" >&2; exit 1; }
 GPG_PASSPHRASE='self test pass 123' bash "$HERE/new_linux_gpg_key.sh" "$T/key" >/dev/null
 mkdir -p art d/DEBIAN d/usr/bin rb/SPECS rb/BUILD rb/RPMS rb/SOURCES
 printf 'Package: clinora-selftest\nVersion: 1.0\nArchitecture: all\nMaintainer: t <t@example.com>\nDescription: self test\n' > d/DEBIAN/control; echo hi > d/usr/bin/x
-dpkg-deb --build d art/clinora_1.0_all.deb >/dev/null
+dpkg-deb -Zgzip --build d art/clinora_1.0_all.deb >/dev/null     # gzip members, like the Tauri bundler writes
 printf 'Name: clinora-selftest\nVersion: 1.0\nRelease: 1\nSummary: t\nLicense: MIT\nBuildArch: noarch\n%%description\nt\n%%files\n' > rb/SPECS/t.spec
 rpmbuild --define "_topdir $T/rb" -bb rb/SPECS/t.spec >/dev/null 2>&1; cp rb/RPMS/noarch/*.rpm art/
 echo appimage-bytes > art/Clinora_1.0_amd64.AppImage
@@ -31,4 +31,7 @@ LINUX_GPG_PASSPHRASE=wrong bash "$HERE/sign_linux.sh" art >/dev/null 2>&1 && fai
 LINUX_GPG_PRIVATE_KEY="" bash "$HERE/sign_linux.sh" art >/dev/null 2>&1 && fail "an empty key was accepted"; [[ $? -ne 0 ]] || true
 rc=0; LINUX_GPG_PRIVATE_KEY="" bash "$HERE/sign_linux.sh" art >/dev/null 2>&1 || rc=$?; [[ $rc -eq 2 ]] || fail "missing key must exit with code 2 (got $rc)"
 rc=0; LINUX_GPG_PRIVATE_KEY="bm90IGEga2V5" bash "$HERE/sign_linux.sh" art >/dev/null 2>&1 || rc=$?; [[ $rc -eq 1 ]] || fail "garbage key must exit with code 1 (got $rc)"
+ar t art/clinora_1.0_all.deb | grep -q '^_gpgorigin$' || fail "the .deb has no embedded signature"
+# the bundler must have embedded a signature in the AppImage when the workflow demands it: a plain file is refused
+rc=0; REQUIRE_APPIMAGE_EMBEDDED=1 bash "$HERE/sign_linux.sh" art >/dev/null 2>&1 || rc=$?; [[ $rc -eq 1 ]] || fail "an AppImage without an embedded signature must be refused when required (got $rc)"
 echo "sign_linux self-test passed"

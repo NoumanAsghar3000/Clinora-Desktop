@@ -139,15 +139,22 @@ function buildMenus() {
   for (const o of opts) rows.push({ req: `${o.label}|${o.required_gb} GB${o.memory_ok ? "" : " - not met"}`, bad: !o.memory_ok });
   setDd("dd-model", itemsHtml(rows));
 }
-let openMenu = "";
+let openMenu = ""; let hoverOpenedAt = 0;
 function setMenu(name: string) {
   openMenu = name;
   for (const b of document.querySelectorAll<HTMLButtonElement>(".mb-btn")) b.setAttribute("aria-expanded", String(b.dataset.menu === name));
   for (const n of ["file", "model", "help"]) $("dd-" + n).hidden = n !== name;
 }
 for (const b of document.querySelectorAll<HTMLButtonElement>(".mb-btn")) {
-  b.onclick = (e) => { e.stopPropagation(); if (b.dataset.menu !== openMenu) buildMenus(); setMenu(openMenu === b.dataset.menu ? "" : b.dataset.menu!); };
-  b.onmouseenter = () => { if (openMenu && openMenu !== b.dataset.menu) { buildMenus(); setMenu(b.dataset.menu!); } };
+  // Moving the pointer onto another title while a menu is open switches to it; the click that follows must NOT toggle it shut again
+  // (the pointer always arrives before the click, so a hover-switch + click used to close the menu the user was trying to open).
+  b.onclick = (e) => {
+    e.stopPropagation(); const name = b.dataset.menu!;
+    if (name === openMenu && Date.now() - hoverOpenedAt < 800) return;
+    if (name !== openMenu) buildMenus();
+    setMenu(openMenu === name ? "" : name);
+  };
+  b.onmouseenter = () => { if (openMenu && openMenu !== b.dataset.menu) { buildMenus(); setMenu(b.dataset.menu!); hoverOpenedAt = Date.now(); } };
 }
 document.addEventListener("click", () => setMenu(""));
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && openMenu) setMenu(""); });

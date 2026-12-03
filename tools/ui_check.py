@@ -69,8 +69,25 @@ def open_(qs): drv.get(f"http://127.0.0.1:{port}/index.html?{qs}"); time.sleep(0
 def text(sel):
     try: return drv.find_element(By.CSS_SELECTOR, sel).get_attribute("innerText") or ""
     except Exception: return ""
-def menu(name): drv.find_element(By.CSS_SELECTOR, f".mb-btn[data-menu={name}]").click(); time.sleep(0.15)
-def item(act, arg=""): return drv.find_element(By.CSS_SELECTOR, f'button.it[data-act="{act}"][data-arg="{arg}"]')
+def menu(name):
+    """Open a menu and wait until it is really shown. Idempotent: a menu that is already open (e.g. opened by the pointer arriving on its title) is left open
+    instead of being clicked shut, and any other open menu is closed first by Escape."""
+    dd = drv.find_element(By.ID, f"dd-{name}")
+    if not dd.is_displayed():
+        drv.find_element(By.TAG_NAME, "body").send_keys(Keys.ESCAPE)
+        drv.find_element(By.CSS_SELECTOR, f".mb-btn[data-menu={name}]").click()
+        wait(lambda: drv.find_element(By.ID, f"dd-{name}").is_displayed(), 5, f"{name} menu to open")
+    time.sleep(0.1)
+def item(act, arg=""):
+    el = drv.find_element(By.CSS_SELECTOR, f'button.it[data-act="{act}"][data-arg="{arg}"]')
+    js("arguments[0].scrollIntoView({block: 'nearest'})", el)
+    return el
+def pick(act, arg=""):
+    """Click a menu item reliably: scroll it into view, then a real click; if the driver still refuses (overlapping layer), dispatch the click in the page."""
+    el = item(act, arg)
+    wait(lambda: el.is_displayed(), 5, f"menu item {act}/{arg} to be visible")
+    try: el.click()
+    except Exception: js("arguments[0].click()", el)
 def hidden(el_id): return js("return document.getElementById(arguments[0]).hidden", el_id)
 def attach(names):
     inp = drv.find_element(By.ID, "file"); js("arguments[0].hidden=false", inp)
@@ -110,12 +127,12 @@ try:
     check("Model menu: Select Model (4B/27B), Select Quantization (8/16-bit), CPU/GPU, Change Model Folder",
           all(x in t for x in ("MedGemma 4B", "MedGemma 27B", "8-bit", "16-bit", "CPU", "GPU", "Change Model Folder")), t.replace("\n", " | ")[:300]); shot("02-model-menu")
     check("64 GB: 27B 8-bit selectable, 27B 16-bit (96 GB) disabled with its requirement", item("model", "27b").get_attribute("disabled") is None and item("quant", "16bit").get_attribute("disabled") is None)
-    item("model", "27b").click(); wait(lambda: "27B" in drv.find_element(By.ID, "badge").text, 15, "27B loaded")
+    pick("model", "27b"); wait(lambda: "27B" in drv.find_element(By.ID, "badge").text, 15, "27B loaded")
     menu("model"); check("on 27B the 16-bit choice needs 96 GB: disabled, red reason", item("quant", "16bit").get_attribute("disabled") is not None and "Needs 96 GB" in text("#dd-model") and drv.find_elements(By.CSS_SELECTOR, "#dd-model small.red"), text("#dd-model")[:200])
     check("minimum-memory table lists 12 / 24 / 64 / 96 GB", all(x in text("#dd-model") for x in ("12 GB", "24 GB", "64 GB", "96 GB")))
     drv.find_element(By.TAG_NAME, "body").send_keys(Keys.ESCAPE)
     menu("help"); t = text("#dd-help"); check("Help menu: Check for Updates, About Clinora", "Check for Updates" in t and "About Clinora" in t)
-    item("about").click(); time.sleep(0.3); check("About Clinora shows version and the offline note", "1.1.0" in text("#info-body") and "offline" in text("#info-body").lower()); shot("02b-about")
+    pick("about"); time.sleep(0.3); check("About Clinora shows version and the offline note", "1.1.0" in text("#info-body") and "offline" in text("#info-body").lower()); shot("02b-about")
     drv.find_element(By.CSS_SELECTOR, "#info-btns button").click()
 
     # ---- 3. red hardware / memory warnings
@@ -155,7 +172,7 @@ try:
     attach(["color.png"]); check("a colour image is not guessed as radiology", "Not radiology" in text("#chips")); clear_chips()
 
     # ---- 5. report dialog -> PDF with the question + images (File > Save Report as PDF)
-    menu("file"); check("Save Report as PDF enabled after an answer", item("save-report").get_attribute("disabled") is None); item("save-report").click()
+    menu("file"); check("Save Report as PDF enabled after an answer", item("save-report").get_attribute("disabled") is None); pick("save-report")
     wait(lambda: not hidden("case"), 5, "case dialog")
     for i, v in (("c-name", "Test Patient"), ("c-id", "MRN-77"), ("c-age", "62 / F"), ("c-doc", "Dr Demo")): drv.find_element(By.ID, i).send_keys(v)
     shot("05-report-dialog"); drv.find_element(By.ID, "case-save").click()
@@ -192,15 +209,15 @@ try:
     check("'Open download page' asks the shell to open the release URL", js("return window.__opened") == "https://github.com/NoumanAsghar3000/Clinora-Desktop/releases/tag/v1.2.0")
     drv.find_element(By.ID, "up-no").click(); check("Dismiss hides the notice", hidden("update"))
     for qs, want in (("update=none", "up to date"), ("update=err", "Could not reach GitHub"), ("update=yes", "1.2.0")):
-        open_("scenario=ready&" + qs); menu("help"); item("check-updates").click(); time.sleep(0.6); check(f"Help > Check for Updates ({qs})", want.lower() in text("#info").lower(), text("#info")[:120]); drv.find_element(By.CSS_SELECTOR, "#info-btns button").click()
+        open_("scenario=ready&" + qs); menu("help"); pick("check-updates"); time.sleep(0.6); check(f"Help > Check for Updates ({qs})", want.lower() in text("#info").lower(), text("#info")[:120]); drv.find_element(By.CSS_SELECTOR, "#info-btns button").click()
 
     # ---- 8. theme, New Case, Exit
     open_("scenario=ready&ram=64"); wait(lambda: "MedGemma" in drv.find_element(By.ID, "badge").text, 15, "ready")
     drv.find_element(By.ID, "theme").click(); time.sleep(0.3)
     check("theme toggle switches theme", js("return document.documentElement.dataset.theme") in ("dark", "light")); shot("08-theme")
-    drv.find_element(By.ID, "input").send_keys("hello"); send(); menu("file"); item("new-case").click(); time.sleep(0.4)
+    drv.find_element(By.ID, "input").send_keys("hello"); send(); menu("file"); pick("new-case"); time.sleep(0.4)
     check("File > New Case clears the conversation and restores the welcome screen", not drv.find_elements(By.CSS_SELECTOR, ".msg") and drv.find_elements(By.ID, "empty") and not drv.find_elements(By.CSS_SELECTOR, "#chips .chip"))
-    menu("file"); item("exit").click(); time.sleep(0.3); check("File > Exit calls the shell's exit command", js("return window.__exited") is True)
+    menu("file"); pick("exit"); time.sleep(0.3); check("File > Exit calls the shell's exit command", js("return window.__exited") is True)
 finally:
     drv.quit(); srv.shutdown()
 print(f"\n{sum(results)}/{len(results)} UI checks passed; screenshots in {OUT}")
