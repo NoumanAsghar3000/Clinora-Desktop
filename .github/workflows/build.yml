@@ -73,7 +73,7 @@ jobs:
       # throw-away GPG key, real .deb / .rpm: signs, verifies with a fresh keyring and `rpm -K`, and proves tampering / a wrong passphrase / no key are rejected
       - name: Linux signing scripts self-test (GPG key generation, rpm + deb + AppImage signing, verification, tamper detection)
         run: |
-          sudo apt-get update && sudo apt-get install -y rpm gnupg
+          sudo apt-get update && sudo apt-get install -y rpm gnupg debsigs binutils
           bash tools/test_sign_linux.sh
 
       - name: Update-check logic (version comparison, release-URL allow-list, asset choice) - needs the GTK/WebKit dev packages to link
@@ -133,7 +133,7 @@ jobs:
       - name: System packages (WebKitGTK build files, rpm tools, virtual display)
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential libssl-dev libgtk-3-dev librsvg2-dev libxdo-dev patchelf rpm desktop-file-utils xvfb file gnupg
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential libssl-dev libgtk-3-dev librsvg2-dev libxdo-dev patchelf rpm debsigs binutils desktop-file-utils xvfb file gnupg
 
       - name: Signing key check (repository secrets)
         run: |
@@ -145,6 +145,11 @@ jobs:
             echo "::error::The LINUX_GPG_PRIVATE_KEY secret is missing or empty (create one with tools/new_linux_gpg_key.sh)."; exit 1
           fi
           echo "LINUX_SIGN=1" >> "$GITHUB_ENV"
+
+      # imports the key into a private GnuPG home and exports SIGN / SIGN_KEY / APPIMAGETOOL_SIGN_PASSPHRASE so the AppImage bundler EMBEDS a signature in the AppImage
+      - name: Import the signing key (repository secrets)
+        if: env.LINUX_SIGN == '1'
+        run: bash tools/linux_gpg_import.sh
 
       - name: Download + stage the llama.cpp Linux engines (CPU and Vulkan GPU)
         run: |
@@ -171,6 +176,8 @@ jobs:
 
       - name: "Sign with GPG - rpm embedded signature, detached .asc for every file, SHA256SUMS(.asc), public key + fingerprint"
         if: env.LINUX_SIGN == '1'
+        env:
+          REQUIRE_APPIMAGE_EMBEDDED: "1"      # the AppImage must carry the signature the bundler embedded (SIGN=1), not just a detached one
         run: bash tools/sign_linux.sh out
 
       - name: Checksums only (unsigned build)
