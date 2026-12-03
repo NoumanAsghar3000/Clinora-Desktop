@@ -1,0 +1,15 @@
+{
+  "bundle": {
+    "active": true,
+    "targets": ["appimage", "deb", "rpm"],
+    "category": "Medical",
+    "shortDescription": "Offline clinical assistant built on MedGemma",
+    "longDescription": "Clinora runs Google's MedGemma entirely on this computer: no patient data leaves it. Decision support only.",
+    "resources": { "../staging/backend": "backend" },
+    "linux": {
+      "appimage": { "bundleMediaFramework": false },
+      "deb": { "section": "science", "priority": "optional" },
+      "rpm": { "release": "1" }
+    }
+  }
+}
