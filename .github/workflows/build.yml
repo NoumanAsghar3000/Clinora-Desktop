@@ -169,7 +169,7 @@ jobs:
           NO_STRIP: "1"
         run: |
           npm ci
-          npx tauri build --bundles appimage,deb,rpm
+          npx tauri build --config src-tauri/tauri.linux-bundle.conf.json --bundles appimage,deb,rpm
           mkdir -p out
           cp target/release/bundle/appimage/*.AppImage target/release/bundle/deb/*.deb target/release/bundle/rpm/*.rpm out/
           ls -la out
