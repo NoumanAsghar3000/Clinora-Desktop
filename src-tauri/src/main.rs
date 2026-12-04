@@ -129,6 +129,9 @@ fn base_status(cfg: &Config, hwd: &hw::Hardware, inv: Option<&select::Inventory>
     let mut warnings = vec![];
     if (compute == Compute::Cpu && !cpu_ok) || (compute == Compute::Gpu && !gpu_ok) { warnings.push(backend::processor_warning(compute).to_string()); }
     if inv.is_some() { if let Some((f, p)) = sel { if let Some(w) = memory_warning(f, p, hwd) { warnings.push(w); } } }
+    if compute == Compute::Gpu && gpu_ok {
+        if let (Some(i), Some((f, p))) = (inv, sel) { if let Some(plan) = select::find(i, f, p) { if let Some(w) = backend::gpu_memory_warning(&plan, hwd) { warnings.push(w); } } }
+    }
     Status {
         model_dir: cfg.model_dir.clone(), compute: cfg.compute.clone(), idle_minutes: cfg.idle_minutes,
         sel_model: sel.map(|x| x.0.id().to_string()).unwrap_or_default(), sel_quant: sel.map(|x| x.1.id().to_string()).unwrap_or_default(),
@@ -405,6 +408,14 @@ fn create_main_window(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>
         Ok(a) if !guard::allowed_test_browser_args(&a).is_empty() => builder.additional_browser_args(&guard::allowed_test_browser_args(&a)),
         _ => builder,
     };
+    // Linux (WebKitGTK) DENIES camera access unless the app answers the permission request, so the "Camera" button would silently never work there.
+    // Only the camera is allowed (the user just pressed the camera button, the page is our own bundled UI and its CSP forbids any other origin);
+    // microphone, location, notifications and everything else stay denied. Windows keeps WebView2's own behaviour, which is what the e2e suite exercises.
+    #[cfg(target_os = "linux")]
+    let builder = builder.on_permission_request(|_, kind| match kind {
+        tauri::webview::PermissionKind::Camera => tauri::webview::PermissionResponse::Allow,
+        _ => tauri::webview::PermissionResponse::Deny,
+    });
     builder.build()?;
     Ok(())
 }

@@ -237,7 +237,7 @@ function renderChips() {
   const box = $("chips"); box.innerHTML = "";
   for (const a of atts) {
     const d = document.createElement("div"); d.className = "chip";
-    d.innerHTML = `${a.thumb ? `<img src="${a.thumb}" alt="">` : `<div class="ico">📄</div>`}<div><span>${esc(a.name)}</span><small class="${a.warn ? "err" : ""}">${esc(a.warn || a.label)}</small>${a.kind === "image" && a.images.length ? `<button class="rad${a.radiology ? " on" : ""}" title="Radiology images get the full structured report (Findings / Impression / Recommendations). Click if the guess is wrong." aria-pressed="${a.radiology}">${a.radiology ? "Radiology ✓" : "Not radiology"}</button>` : ""}</div><button class="rm" title="Remove">✕</button>`;
+    d.innerHTML = `<button class="rm" title="Remove">✕</button>${a.thumb ? `<img src="${a.thumb}" alt="">` : `<div class="ico">📄</div>`}<div><span>${esc(a.name)}</span><small class="${a.warn ? "err" : ""}">${esc(a.warn || a.label)}</small>${a.kind === "image" && a.images.length ? `<button class="rad${a.radiology ? " on" : ""}" title="Radiology images get the full structured report (Findings / Impression / Recommendations). Click if the guess is wrong." aria-pressed="${a.radiology}">${a.radiology ? "Radiology ✓" : "Not radiology"}</button>` : ""}</div>`;
     d.querySelector<HTMLButtonElement>("button.rm")!.onclick = () => { atts = atts.filter((x) => x.id !== a.id); renderChips(); };
     const rad = d.querySelector<HTMLButtonElement>("button.rad"); if (rad) rad.onclick = () => { a.radiology = !a.radiology; renderChips(); };
     box.appendChild(d);

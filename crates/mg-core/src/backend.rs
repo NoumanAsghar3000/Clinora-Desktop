@@ -45,6 +45,15 @@ pub fn processor_available(c: Compute, hw: &Hardware, engine_root: &Path) -> boo
     match c { Compute::Cpu => server_exe(engine_root, Compute::Cpu).is_file(), Compute::Gpu => hw.gpu_ok && server_exe(engine_root, Compute::Gpu).is_file() }
 }
 
+/// GPU mode only: the dedicated video memory is compared with the size of the files that would have to be resident. Not a block (llama.cpp offloads as
+/// many layers as fit and runs the rest from system RAM), but the user is told in red why it will be slower.
+pub fn gpu_memory_warning(plan: &Plan, hw: &Hardware) -> Option<String> {
+    let need = plan.model_bytes + plan.mmproj_bytes;
+    if hw.vram == 0 || hw.vram >= need { return None; }
+    let gb = |b: u64| (b as f64 / (1u64 << 30) as f64).ceil() as u64;
+    Some(format!("GPU memory ({} GB) is smaller than {} ({} GB): part of the model runs from system RAM, which is slower.", gb(hw.vram), choice_label(plan.family, plan.precision), gb(need)))
+}
+
 /// What the user asked for: the saved pick, else the first variant present in the folder (fixed order, never by RAM).
 pub fn selected_choice(cfg: &Config, inv: &Inventory) -> Option<(Family, Precision)> {
     match (Family::parse(&cfg.model), Precision::parse(&cfg.quant)) {
@@ -262,6 +271,13 @@ mod tests {
     use crate::GIB;
     fn hw(total_gb: u64) -> Hardware { Hardware { total_ram: total_gb * GIB, free_ram: total_gb * GIB, ..Default::default() } }
 
+    #[test] fn a_gpu_smaller_than_the_model_gets_a_warning_but_never_a_block() {
+        let plan = Plan { family: Family::G27, family_label: "MedGemma 27B".into(), precision: Precision::Bit8, model: "m.gguf".into(), mmproj: None, quant: "Q8_0".into(),
+            model_bytes: 29 * GIB, mmproj_bytes: GIB, multimodal: true, ctx: 8192, note: String::new() };
+        let small = Hardware { vram: 12 * GIB, ..Default::default() }; let big = Hardware { vram: 48 * GIB, ..Default::default() };
+        let w = gpu_memory_warning(&plan, &small).unwrap(); assert!(w.contains("12 GB") && w.contains("30 GB") && w.contains("MedGemma 27B 8-bit"), "{w}");
+        assert!(gpu_memory_warning(&plan, &big).is_none() && gpu_memory_warning(&plan, &Hardware::default()).is_none());
+    }
     #[test] fn missing_folder_triggers_relink() {
         let cfg = Config { compute: "cpu".into(), model_dir: "/definitely/not/here".into(), ..Default::default() };
         assert_eq!(prepare_with(&cfg, &hw(16), Path::new(".")).unwrap_err(), Prep::NeedFolder(MSG_NOT_FOUND.into()));

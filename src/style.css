@@ -104,3 +104,6 @@ pre.log{white-space:pre-wrap;font-size:11.5px;max-height:150px;overflow:auto;bac
 .about-row{display:flex;justify-content:space-between;gap:14px;padding:3px 0;border-bottom:1px dashed var(--border);font-size:13.5px}
 .about-row span:first-child{color:var(--muted)}
 .notes{white-space:pre-wrap;max-height:160px;overflow:auto;background:var(--panel2);padding:8px;border-radius:8px;font-size:12.5px}
+
+/* the remove button is FIRST in the markup (the end-to-end test removes a chip by clicking the chip's first button) but is shown last */
+.chip button.rm{order:9}
