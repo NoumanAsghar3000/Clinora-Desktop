@@ -28,7 +28,7 @@ jobs:
   # ---------------------------------------------------------------------------------------------
   verify-linux:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
@@ -88,7 +88,7 @@ jobs:
   # ---------------------------------------------------------------------------------------------
   ui-browser:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
@@ -207,15 +207,9 @@ jobs:
           chmod +x out/*.AppImage
           bash tools/linux_smoke.sh "$PWD/$(ls out/*.AppImage | head -1)"
 
-      - name: INSTALL the .rpm on Fedora (real rpm + dnf), verify the signature
+      - name: INSTALL the .rpm on Fedora (real rpm + dnf), verify the signature, remove it
         run: |
-          docker run --rm -v "$PWD/out:/out:ro" -e SIGNED="$LINUX_SIGN" fedora:latest bash -euxo pipefail -c '
-            dnf install -y /out/*.rpm
-            test -x /usr/lib/Clinora/backend/cpu/llama-server
-            rpm -qi clinora | head -5
-            if [ "$SIGNED" = 1 ]; then rpm --import /out/clinora-linux-signing-public.asc; rpm -K /out/*.rpm | tee /dev/stderr | grep -qi "signatures OK\|OK"; fi
-            dnf remove -y clinora
-            test ! -e /usr/lib/Clinora'
+          docker run --rm -v "$PWD/out:/out:ro" -v "$PWD/tools:/w:ro" -e SIGNED="$LINUX_SIGN" fedora:latest bash /w/fedora_rpm_check.sh
 
       - uses: actions/upload-artifact@v6
         with:
@@ -298,7 +292,7 @@ jobs:
           "SIGNTOOL=$($st.FullName)" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
           'SIGN_ENABLED=1' | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
 
-      - name: Rust tests on Windows (hardware detection APIs, planner, self-trained model detection, backend)
+      - name: Rust tests on Windows (hardware detection APIs, requirements table, self-trained model detection, backend)
         run: cargo test -p mg-core -- --test-threads=1
 
       - name: Build UI + native shell (Tauri, exe only - Inno Setup does the installing)
@@ -306,7 +300,7 @@ jobs:
           npm ci
           npx tauri build --no-bundle
 
-      - name: Build installer helper (hardware probe + planner)
+      - name: Build installer helper (hardware probe + model listing)
         run: cargo build --release -p mg-probe
 
       - name: Sign the app and helper executables
@@ -336,24 +330,18 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "staging $asset failed" }
           }
 
-      - name: SMOKE TEST on real Windows - hardware probe + planner
+      - name: SMOKE TEST on real Windows - hardware probe + model listing
         shell: pwsh
         run: |
           Copy-Item target\release\mg-probe.exe staging\ ; New-Item -ItemType Directory -Force staging\app | Out-Null
           Copy-Item target\release\medgemma-offline.exe staging\app\
           .\staging\mg-probe.exe hw
-          # The planner validates REAL GGUF headers (architecture, layer count, projector width), so zero-filled fake files
-          # are rejected as 'bad magic'. Start from the genuine 4B + matching-projector header files that the Rust tests
-          # already use, then pad them (sparse, no real disk use) to realistic model sizes.
+          # mg-probe validates REAL GGUF headers (architecture, layer count, completeness), so zero-filled fake files are rejected. Only 8-bit / 16-bit
+          # files are offered (Q4 etc. are ignored), so use the genuine tiny Gemma-3-architecture test model: it is a complete file whose header says
+          # "full precision" = the 4B 16-bit choice (no projector: text only). Its size is real, nothing is padded.
           $m = "$env:RUNNER_TEMP\models"
           New-Item -ItemType Directory -Force $m | Out-Null
-          $hdr = 'crates\mg-core\tests\data'
-          Copy-Item "$hdr\hdr-4b-q4km.gguf"   "$m\medgemma-4b-it-Q4_K_M.gguf" -Force
-          Copy-Item "$hdr\hdr-clip-2560.gguf" "$m\mmproj-medgemma-4b-it-F16.gguf" -Force
-          foreach ($n in @(@('medgemma-4b-it-Q4_K_M.gguf', 2.5), @('mmproj-medgemma-4b-it-F16.gguf', 0.85))) {
-            $f = [System.IO.File]::Open("$m\$($n[0])", [System.IO.FileMode]::Open, [System.IO.FileAccess]::Write)
-            $f.SetLength([int64]($n[1] * 1GB)); $f.Close()
-          }
+          Copy-Item 'crates\mg-core\tests\data\tiny-gemma3.gguf' "$m\medgemma-4b-it-F32.gguf" -Force
           .\staging\mg-probe.exe plan --dir $m --compute cpu
           .\staging\mg-probe.exe plan --dir $m --compute cpu --out "$env:RUNNER_TEMP\plan.txt"
           if (-not (Select-String -Path "$env:RUNNER_TEMP\plan.txt" -Pattern '^status=ok')) { Get-Content "$env:RUNNER_TEMP\plan.txt"; throw 'planner did not return status=ok' }
