@@ -20,6 +20,8 @@ concurrency:
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 env:
+  # every JavaScript action runs on Node 24 (no "Node.js 20 is deprecated" warnings); the actions below are also pinned to releases that declare node24
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
   LLAMA_TAG: ${{ inputs.llama_tag || 'b12244' }}
 
 jobs:
@@ -32,7 +34,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
-        with: { node-version: 20, cache: npm }
+        with: { node-version: 22, cache: npm }
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-python@v6
@@ -76,7 +78,7 @@ jobs:
           sudo apt-get update && sudo apt-get install -y rpm gnupg debsigs binutils
           bash tools/test_sign_linux.sh
 
-      - name: Update-check logic (version comparison, release-URL allow-list, asset choice) - needs the GTK/WebKit dev packages to link
+      - name: Shell tests - update check + the REAL load / unload commands against fake engines (two models, unload-first rule, memory sums, MedGemma-only restriction; needs GTK/WebKit dev packages and python3)
         run: |
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libxdo-dev
           cargo test -p medgemma-offline
@@ -92,7 +94,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
-        with: { node-version: 20, cache: npm }
+        with: { node-version: 22, cache: npm }
       - uses: actions/setup-python@v6
         with: { python-version: "3.12" }
       - run: |
@@ -124,7 +126,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
-        with: { node-version: 20, cache: npm }
+        with: { node-version: 22, cache: npm }
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-python@v6
@@ -219,7 +221,7 @@ jobs:
 
       - name: Attach to GitHub release (tags only)
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: |
             out/*.AppImage
@@ -249,7 +251,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
-        with: { node-version: 20, cache: npm }
+        with: { node-version: 22, cache: npm }
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-python@v6
@@ -562,7 +564,7 @@ jobs:
 
       - name: Attach to GitHub release (tags only)
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: |
             out/*.exe
