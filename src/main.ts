@@ -6,18 +6,18 @@ import { answerMode } from "./mode";
 import { CameraSession } from "./camera";
 import { buildMessages, streamChat, type AnswerMode, type Turn } from "./chat";
 import { md } from "./md";
+import { bestQuant, bothAvailable, choiceState, famLabel, FAMILIES, QUANTS, QUANT_LABEL, type Family, type Loaded, type Option, type Quant } from "./models";
 import { buildReportPdf, isStructured, parseSections, type ReportFile } from "./report";
 
-interface Option { model: "4b" | "27b"; quant: "8bit" | "16bit"; label: string; required_gb: number; memory_ok: boolean; installed: boolean; file: string; multimodal: boolean }
-interface Status { state: "need_model_folder" | "loading" | "ready" | "idle" | "blocked" | "error"; message: string; model_dir: string; compute: string;
+interface Status { state: "need_model_folder" | "need_model_selection" | "loading" | "ready" | "idle" | "blocked" | "error"; message: string; model_dir: string; compute: string;
   model: string; quant: string; family: string; multimodal: boolean; ctx: number; note: string; idle_minutes: number; model_file: string;
+  loaded: Loaded[]; active: string; rejected: string[];
   sel_model: string; sel_quant: string; total_gb: number; cpu_available: boolean; gpu_available: boolean; warnings: string[]; options: Option[];
   platform: string; version: string; seq?: number }
 interface UpdateInfo { available: boolean; current: string; latest: string; url: string; notes: string; asset: string }
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]!));
-const QUANT_LABEL: Record<string, string> = { "8bit": "8-bit", "16bit": "16-bit" };
 
 let st: Status | null = null;
 let atts: Att[] = []; let pending = 0;
@@ -38,12 +38,17 @@ function render(s: Status) {
   $<HTMLSelectElement>("mem").value = String(s.idle_minutes);
   showWarn();
   buildMenus();
-  if (s.state === "ready" || s.state === "error" || s.state === "need_model_folder" || s.state === "blocked") waiters.splice(0).forEach((w) => w(s.state === "ready"));
-  if (s.state === "idle") {
+  if (s.state === "ready" || s.state === "error" || s.state === "need_model_folder" || s.state === "need_model_selection" || s.state === "blocked") waiters.splice(0).forEach((w) => w(s.state === "ready"));
+  buildModelSelect(s);
+  const act = s.loaded.find((l) => l.model === s.active);
+  if (s.state === "need_model_selection") {
+    badge.classList.add("bad"); badge.textContent = "no model connected";
+    gate.hidden = false; body.innerHTML = selectionHtml(s, true);
+  } else if (s.state === "idle") {
     badge.textContent = "model unloaded · RAM freed"; gate.hidden = true;
   } else if (s.state === "ready") {
     badge.classList.add("ok");
-    badge.textContent = `${s.family} ${s.quant} · ${s.compute.toUpperCase()}${s.multimodal ? " · vision" : " · text only"}`;
+    badge.textContent = `${s.family} ${s.quant} · ${(act?.compute ?? s.compute).toUpperCase()}${s.multimodal ? " · vision" : " · text only"}${s.loaded.length > 1 ? ` · +${s.loaded.length - 1} loaded` : ""}`;
     gate.hidden = true;
   } else if (s.state === "blocked") {
     badge.classList.add("bad"); badge.textContent = "cannot start · see warning"; gate.hidden = true;     // a red warning, not a dead end: the Model menu stays usable
@@ -83,7 +88,8 @@ function showWarn() {
   if (st && st.state !== "need_model_folder") { for (const x of st.warnings ?? []) list.push(x); if (st.state === "blocked" && st.message && !list.includes(st.message)) list.push(st.message); }
   if (flash && !list.includes(flash)) list.push(flash);
   w.hidden = !list.length; w.classList.toggle("hw", list.length > 0);
-  w.innerHTML = list.map((x) => `<div>${esc(x)}</div>`).join("");
+  const rej = st && st.state !== "need_model_folder" && st.rejected?.length ? `<div class="rejected">Not loaded (other AI model): ${st.rejected.map(esc).join(", ")}</div>` : "";
+  w.innerHTML = list.map((x) => `<div>${esc(x)}</div>`).join("") + rej;
 }
 
 /* ---------------- menu bar: File / Model / Help ---------------- */
@@ -113,35 +119,87 @@ function buildMenus() {
     { act: "about", label: "About Clinora", kind: "action" },
   ]));
   // ----- Model menu
-  const s = st; const total = s?.total_gb ?? 0; const opts = s?.options ?? [];
-  const known = !!s && s.state !== "need_model_folder" && opts.some((o) => o.installed);
-  const curM = s?.sel_model ?? ""; const curQ = s?.sel_quant ?? "";
-  const find = (m: string, q: string) => opts.find((o) => o.model === m && o.quant === q);
-  const why = (o?: Option): { disabled: boolean; note: string; red: boolean } => {
-    if (!o) return { disabled: true, note: "", red: false };
-    if (!o.memory_ok) return { disabled: true, note: `Needs ${o.required_gb} GB of memory (${o.label}); this computer has ${total} GB`, red: true };
-    if (!o.installed) return { disabled: true, note: "Not found in the model folder", red: false };
-    return { disabled: false, note: "", red: false };
-  };
+  const sd = st; const total = sd?.total_gb ?? 0; const opts = sd?.options ?? []; const loaded = sd?.loaded ?? [];
+  const known = !!sd && sd.state !== "need_model_folder" && opts.some((o) => o.installed);
+  const curM = (sd?.active || sd?.sel_model || "") as string; const curQ = sd?.sel_quant ?? "";
   const rows: (Item | "sep" | { label: string } | { req: string; bad: boolean })[] = [{ label: "Select Model" }];
-  for (const m of ["4b", "27b"] as const) {
-    const w = why(find(m, curQ || "8bit")); rows.push({ act: "model", arg: m, label: `MedGemma ${m.toUpperCase()}`, kind: "radio", checked: curM === m, disabled: busy || (!known && !s) || (w.disabled && curM !== m), note: curM === m ? "" : w.note, red: w.red });
+  for (const m of FAMILIES) {
+    const q = bestQuant(opts, loaded, total, m, curQ || "8bit"); const here = loaded.find((l) => l.model === m);
+    const c = q ? choiceState(opts, loaded, total, m, q) : { action: "none" as const, disabled: true, note: choiceState(opts, loaded, total, m, (curQ || "8bit") as Quant).note, red: choiceState(opts, loaded, total, m, (curQ || "8bit") as Quant).red };
+    rows.push({ act: "model", arg: m, label: famLabel(m), kind: "radio", checked: curM === m && !!here, disabled: busy || !known || c.disabled, note: here ? `Loaded in ${QUANT_LABEL[here.quant]}${curM === m ? "" : " - click to use"}` : c.note, red: !here && c.red });
   }
   rows.push({ label: "Select Quantization" });
-  for (const q of ["8bit", "16bit"] as const) {
-    const w = why(find(curM || "4b", q)); rows.push({ act: "quant", arg: q, label: QUANT_LABEL[q], kind: "radio", checked: curQ === q, disabled: busy || (!known && !s) || (w.disabled && curQ !== q), note: curQ === q ? "" : w.note, red: w.red });
+  const target = (curM || (loaded[0]?.model ?? "4b")) as Family;
+  for (const q of QUANTS) {
+    const c = choiceState(opts, loaded, total, target, q);
+    rows.push({ act: "quant", arg: q, label: QUANT_LABEL[q], kind: "radio", checked: c.action === "use", disabled: busy || !known || c.disabled, note: c.action === "use" ? "" : c.note, red: c.red });
   }
   rows.push({ label: "Switch CPU / GPU" });
-  const cpuOk = !!s?.cpu_available, gpuOk = !!s?.gpu_available;
-  rows.push({ act: "compute", arg: "cpu", label: "CPU", kind: "radio", checked: s?.compute !== "gpu", disabled: busy || !cpuOk, note: cpuOk ? "" : "CPU is not available in Current System", red: !cpuOk });
-  rows.push({ act: "compute", arg: "gpu", label: "GPU", kind: "radio", checked: s?.compute === "gpu", disabled: busy || !gpuOk, note: gpuOk ? "" : "GPU is not available in Current System", red: !gpuOk });
+  const cpuOk = !!sd?.cpu_available, gpuOk = !!sd?.gpu_available;
+  const mismatch = loaded.filter((l) => l.compute !== (sd?.compute ?? "cpu"));
+  rows.push({ act: "compute", arg: "cpu", label: "CPU", kind: "radio", checked: sd?.compute !== "gpu", disabled: busy || !cpuOk, note: cpuOk ? "" : "CPU is not available in Current System", red: !cpuOk });
+  rows.push({ act: "compute", arg: "gpu", label: "GPU", kind: "radio", checked: sd?.compute === "gpu", disabled: busy || !gpuOk, note: gpuOk ? (mismatch.length ? `${mismatch.map((l) => famLabel(l.model)).join(", ")} stays on ${mismatch[0].compute.toUpperCase()} until it is unloaded and loaded again` : "") : "GPU is not available in Current System", red: !gpuOk });
+  if (loaded.length) {
+    rows.push("sep", { label: "Unload" });
+    for (const l of loaded) rows.push({ act: "unload", arg: l.model, label: `Unload ${famLabel(l.model)} (${QUANT_LABEL[l.quant]})`, kind: "action", disabled: busy });
+    if (loaded.length > 1) rows.push({ act: "unload", arg: "all", label: "Unload all models", kind: "action", disabled: busy });
+  }
   rows.push("sep", { act: "folder", label: "Change Model Folder…", kind: "action", disabled: busy }, "sep", { label: `Minimum memory (this computer: ${total || "?"} GB)` });
   for (const o of opts) rows.push({ req: `${o.label}|${o.required_gb} GB${o.memory_ok ? "" : " - not met"}`, bad: !o.memory_ok });
   setDd("dd-model", itemsHtml(rows));
 }
+
+/* ---------------- Model Selection: the dialog (nothing connected) and the chat-window control (both models present) ---------------- */
+function modelCard(s: Status, m: Family): string {
+  const opts = s.options; const here = s.loaded.find((l) => l.model === m);
+  if (!opts.some((o) => o.model === m && o.installed) && !here) return "";
+  const state = here ? `<span class="ms-state on">${here.state === "idle" ? "Loaded - unloaded to free memory" : here.state === "loading" ? "Loading..." : "Loaded"} · ${QUANT_LABEL[here.quant]} · ${here.compute.toUpperCase()}${s.active === m ? " · in use" : ""}</span>` : `<span class="ms-state">Not loaded</span>`;
+  const btns = QUANTS.map((q) => {
+    const o = opts.find((x) => x.model === m && x.quant === q); if (!o?.installed && here?.quant !== q) return "";
+    const c = choiceState(opts, s.loaded, s.total_gb, m, q);
+    if (c.action === "use") return s.active === m ? "" : `<button class="ms-btn" data-ms="use" data-model="${m}">Use ${QUANT_LABEL[q]}</button>`;
+    return `<button class="ms-btn" data-ms="load" data-model="${m}" data-quant="${q}"${c.disabled ? " disabled" : ""}>Load ${QUANT_LABEL[q]}</button>${c.note ? `<small class="${c.red ? "red" : ""}">${esc(c.note)}</small>` : ""}`;
+  }).join("");
+  const unload = here ? `<button class="ms-btn ghost" data-ms="unload" data-model="${m}">Unload</button>` : "";
+  return `<div class="ms-card"><div class="ms-head"><b>${famLabel(m)}</b>${state}</div><div class="ms-actions">${btns}${unload}</div></div>`;
+}
+function selectionHtml(s: Status, dialog: boolean): string {
+  const cards = FAMILIES.map((m) => modelCard(s, m)).join("");
+  const proc = `<div class="ms-proc">Processor for the next load: <button class="ms-btn${s.compute !== "gpu" ? " on" : ""}" data-ms="compute" data-arg="cpu"${s.cpu_available ? "" : " disabled"}>CPU</button> <button class="ms-btn${s.compute === "gpu" ? " on" : ""}" data-ms="compute" data-arg="gpu"${s.gpu_available ? "" : " disabled"}>GPU</button>` +
+    `${s.cpu_available ? "" : `<small class="red">CPU is not available in Current System</small>`}${s.gpu_available ? "" : `<small class="red">GPU is not available in Current System</small>`}</div>`;
+  const rej = s.rejected?.length ? `<p class="red">${esc(s.warnings.find((w) => w.startsWith("Only medgemma")) ?? "")}</p><p class="muted">Not loaded: ${s.rejected.map(esc).join(", ")}</p>` : "";
+  if (!dialog) return cards + proc;
+  return `<h2>Model Selection</h2><p class="muted">No model is connected. Choose the MedGemma model to load. 27B and 4B can be loaded together; a model loaded in 8-bit must be unloaded before it can be loaded in 16-bit.</p>${cards}${proc}${rej}<div id="gate-err" class="red"></div><div class="btns"><button class="ghost" id="ms-folder">Change model folder…</button></div>`;
+}
+/** Shared click handling for the dialog and the popover. */
+async function modelSelectClick(e: Event) {
+  const b = (e.target as HTMLElement).closest<HTMLButtonElement>("button[data-ms]"); if (!b || b.disabled) return;
+  e.stopPropagation();
+  try {
+    const m = b.dataset.model as Family | undefined; const k = b.dataset.ms;
+    if (k === "load") await invoke("load_model", { model: m, quant: b.dataset.quant });
+    else if (k === "use") await invoke("set_active_model", { model: m });
+    else if (k === "unload") await invoke("unload_model", { model: m });
+    else if (k === "compute") await invoke("set_compute", { compute: b.dataset.arg });
+  } catch (err) { const ge = document.getElementById("gate-err"); if (ge) ge.textContent = String(err); flashWarn(String(err)); }
+}
+$("gate-body").addEventListener("click", (e) => { if ((e.target as HTMLElement).closest("#ms-folder")) { void pickFolder(); return; } void modelSelectClick(e); });
+$("msel-pop").addEventListener("click", (e) => void modelSelectClick(e));
+$("msel").onclick = (e) => { e.stopPropagation(); setMenu(""); const pop = $("msel-pop"); pop.hidden = !pop.hidden; $("msel").setAttribute("aria-expanded", String(!pop.hidden)); };
+document.addEventListener("click", (e) => { if (!(e.target as HTMLElement).closest("#msel-wrap")) { $("msel-pop").hidden = true; $("msel").setAttribute("aria-expanded", "false"); } });
+function buildModelSelect(s: Status) {
+  const show = bothAvailable(s.options) && s.state !== "need_model_folder" && s.state !== "need_model_selection";
+  $("msel-wrap").hidden = !show;
+  if (!show) { $("msel-pop").hidden = true; return; }
+  const act = s.loaded.find((l) => l.model === s.active);
+  $("msel").textContent = `Model Selection${act ? ": " + famLabel(act.model).replace("MedGemma ", "") + " " + QUANT_LABEL[act.quant] : ""} ▾`;
+  const html = selectionHtml(s, false); const pop = $("msel-pop"); if (pop.dataset.h !== html) { pop.dataset.h = html; pop.innerHTML = html; }
+}
 let openMenu = ""; let hoverOpenedAt = 0;
+function closeMsel() { const pop = document.getElementById("msel-pop"); if (pop) pop.hidden = true; document.getElementById("msel")?.setAttribute("aria-expanded", "false"); }
 function setMenu(name: string) {
   openMenu = name;
+  if (name) closeMsel();                       // two open panels would overlap
   for (const b of document.querySelectorAll<HTMLButtonElement>(".mb-btn")) b.setAttribute("aria-expanded", String(b.dataset.menu === name));
   for (const n of ["file", "model", "help"]) $("dd-" + n).hidden = n !== name;
 }
@@ -170,8 +228,16 @@ async function runMenu(act: string, arg: string) {
     if (act === "new-case") newCase();
     else if (act === "save-report") { const el = lastAnswer(); if (el) openCase(el); }
     else if (act === "exit") { abort?.abort(); await invoke("exit_app"); }
-    else if (act === "model" && st) { if (arg !== st.sel_model) await invoke("select_model", { model: arg, quant: st.sel_quant || "8bit" }); }
-    else if (act === "quant" && st) { if (arg !== st.sel_quant) await invoke("select_model", { model: st.sel_model || "4b", quant: arg }); }
+    else if (act === "model" && st) {
+      const q = bestQuant(st.options, st.loaded, st.total_gb, arg as Family, st.sel_quant || "8bit"); if (!q) return;
+      const c = choiceState(st.options, st.loaded, st.total_gb, arg as Family, q);
+      if (c.action === "use") await invoke("set_active_model", { model: arg }); else await invoke("load_model", { model: arg, quant: q });
+    }
+    else if (act === "quant" && st) {
+      const m = (st.active || st.sel_model || st.loaded[0]?.model || "4b") as Family; const c = choiceState(st.options, st.loaded, st.total_gb, m, arg as Quant);
+      if (c.action === "load") await invoke("load_model", { model: m, quant: arg });
+    }
+    else if (act === "unload") await invoke("unload_model", { model: arg === "all" ? null : arg });
     else if (act === "compute") { if (arg !== st?.compute) await invoke("set_compute", { compute: arg }); }
     else if (act === "folder") await invoke<boolean>("pick_model_folder");
     else if (act === "check-updates") await showUpdateDialog();
@@ -220,7 +286,7 @@ function showUpdateBar(u: UpdateInfo) {
 $("mem").onchange = (e) => { void invoke("set_memory_mode", { minutes: Number((e.target as HTMLSelectElement).value) }); };
 /** Reload the model after an idle unload and wait until it is ready (or failed). */
 function wake(): Promise<boolean> {
-  return new Promise((res) => { waiters.push(res); void invoke("retry"); });
+  return new Promise((res) => { waiters.push(res); void invoke("wake"); });
 }
 async function pickFolder() {
   try { await invoke<boolean>("pick_model_folder"); }                      // Rust validates + persists + restarts backend

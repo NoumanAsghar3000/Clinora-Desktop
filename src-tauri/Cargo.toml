@@ -16,6 +16,10 @@ base64 = "0.22"
 ureq = { version = "2", default-features = false, features = ["tls", "native-certs"] }
 mg-core = { path = "../crates/mg-core" }
 
+[dev-dependencies]
+# the REAL commands (load / unload / selection rules / persistence) are exercised against fake engines with the mock runtime
+tauri = { version = "2", features = ["test"] }
+
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]

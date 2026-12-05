@@ -180,7 +180,7 @@ pub struct Check { pub errors: Vec<String>, pub warnings: Vec<String> }
 pub fn check_pair(family: Family, model: &GgufInfo, mmproj: Option<(&str, &GgufInfo)>) -> Check {
     let mut c = Check::default();
     if model.arch != "gemma3" {
-        c.errors.push(format!("this is not a Gemma 3 model (architecture '{}'); MedGemma uses 'gemma3'", model.arch));
+        c.errors.push(crate::requirements::ONLY_MEDGEMMA.to_string());   // not a Gemma 3 architecture (the header says '{arch}') = another AI model
         return c;
     }
     match (family, model.block_count) {
@@ -190,9 +190,9 @@ pub fn check_pair(family: Family, model: &GgufInfo, mmproj: Option<(&str, &GgufI
         _ => {}
     }
     if let Some((mname, m)) = mmproj {
-        if m.arch != "clip" { c.errors.push(format!("{mname} is not a vision projector (architecture '{}')", m.arch)); }
+        if m.arch != "clip" { c.errors.push(crate::requirements::ONLY_MEDGEMMA.to_string()); }
         else {
-            if let Some(p) = &m.projector_type { if p != "gemma3" { c.errors.push(format!("{mname} is a '{p}' projector, MedGemma needs 'gemma3'")); } }
+            if let Some(p) = &m.projector_type { if p != "gemma3" { c.errors.push(crate::requirements::ONLY_MEDGEMMA.to_string()); } }
             if let (Some(pd), Some(e)) = (m.projection_dim, model.embedding_length) {
                 if pd != e {
                     let known = |d: u64| d == 5376 || d == 2560;       // Gemma 3 27B / 4B widths
@@ -243,16 +243,16 @@ mod tests {
     #[test] fn odd_dimensions_only_warn_and_non_projectors_are_errors() {
         let m = read_info(&data("tiny-gemma3.gguf")).unwrap(); let bad = read_info(&data("tiny-clip-128.gguf")).unwrap();   // tiny test geometry
         let c = check_pair(Family::G4, &m, Some(("mmproj-F16.gguf", &bad))); assert!(c.errors.is_empty() && c.warnings.iter().any(|w| w.contains("128")), "{c:?}");
-        assert!(check_pair(Family::G4, &m, Some(("m.gguf", &m))).errors[0].contains("not a vision projector"));
+        assert!(check_pair(Family::G4, &m, Some(("m.gguf", &m))).errors[0].contains("Only medgemma 27 or 4 Billion multimodal"));
         let other = GgufInfo { arch: "clip".into(), projector_type: Some("qwen2vl".into()), projection_dim: Some(3584), ..Default::default() };
-        assert!(check_pair(Family::G4, &m, Some(("mmproj-qwen.gguf", &other))).errors[0].contains("qwen2vl"));
+        assert!(check_pair(Family::G4, &m, Some(("mmproj-qwen.gguf", &other))).errors[0].contains("Only medgemma 27 or 4 Billion multimodal"));
     }
     #[test] fn wrong_family_by_layer_count_is_an_error_but_unusual_counts_only_warn() {
         let mut m = GgufInfo { arch: "gemma3".into(), block_count: Some(34), ..Default::default() };
         assert!(check_pair(Family::G27, &m, None).errors[0].contains("4B"));
         m.block_count = Some(62); assert!(check_pair(Family::G4, &m, None).errors[0].contains("27B"));
         m.block_count = Some(2); let c = check_pair(Family::G4, &m, None); assert!(c.errors.is_empty() && c.warnings.len() == 1);
-        m.arch = "llama".into(); assert!(check_pair(Family::G4, &m, None).errors[0].contains("not a Gemma 3"));
+        m.arch = "llama".into(); assert!(check_pair(Family::G4, &m, None).errors[0].contains("Only medgemma 27 or 4 Billion multimodal"));
     }
     #[test] fn precision_falls_back_to_the_tensor_table_and_never_breaks_detection() {
         let f16 = GgufInfo { weight_type: Some(1), ..Default::default() }; let q8 = GgufInfo { weight_type: Some(8), ..Default::default() };

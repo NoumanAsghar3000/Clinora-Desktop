@@ -36,10 +36,32 @@ pub struct GgufFile {
     /// Set when the file is unusable (wrong architecture, mismatched vision projector ...); such files are skipped and reported.
     pub problem: Option<String>,
     pub warnings: Vec<String>,
+    /// The header says this is ANOTHER AI model (not a Gemma-3 MedGemma 27B / 4B, or not its vision projector). Never loaded, never connected;
+    /// the user is shown `requirements::ONLY_MEDGEMMA`.
+    pub foreign: bool,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct Inventory { pub files: Vec<GgufFile> }
+impl Inventory {
+    /// File names of the other AI models found (for the red warning's detail line).
+    pub fn foreign_names(&self) -> Vec<String> {
+        self.files.iter().filter(|f| f.foreign).filter_map(|f| f.path.file_name().map(|n| n.to_string_lossy().to_string())).collect()
+    }
+}
+
+/// STRICT RESTRICTION. A weights file is MedGemma 27B / 4B when its header says Gemma-3 architecture AND the real geometry of the 27B (62 layers / 5376 wide)
+/// or 4B (34 layers / 2560 wide) - which every fine-tune and self-trained version keeps whatever its file size. A file with its own geometry (the tiny CI test
+/// model) is accepted only when it is a Gemma-3 file that CLAIMS to be MedGemma 27B / 4B in its name and is not one of the other Gemma-3 sizes
+/// (270M: 18 layers, 1B: 26, 12B: 48). Everything else is another model.
+fn is_foreign_model(f: &GgufFile, i: &gguf::GgufInfo) -> bool {
+    if i.arch != "gemma3" { return true; }
+    if i.family_guess().is_some() { return false; }
+    if matches!(i.block_count, Some(18) | Some(26) | Some(48)) { return true; }
+    let fname = f.path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    let named = fname.contains("medgemma") || i.name.as_ref().map(|n| n.to_ascii_lowercase().contains("medgemma")).unwrap_or(false);
+    !(named && f.family.is_some())
+}
 
 const QUANTS: &[&str] = &[
     "IQ4_XS", "IQ4_NL", "IQ3_XXS", "IQ2_XXS", "IQ1_S", "IQ3_XS", "IQ3_M", "IQ2_M", "IQ2_S", "IQ1_M",
@@ -97,7 +119,7 @@ pub fn classify(path: &Path, size: u64) -> Option<GgufFile> {
         is_mmproj: lower.contains("mmproj"),
         text_only: has_word(&lower, "text"),
         quant_source: if QUANTS.iter().any(|q| upper.contains(*q)) { "name" } else { "unknown" },
-        info: None, problem: None, warnings: vec![],
+        info: None, problem: None, warnings: vec![], foreign: false,
     })
 }
 
@@ -193,6 +215,16 @@ pub fn enrich(inv: &mut Inventory) {
             f.warnings.push(format!("the model is named '{n}', not MedGemma: accepted (fine for your own fine-tune), but it is a general Gemma 3 model if you did not train it"));
         } }
     }
+    mark_foreign(inv);
+}
+
+/// Applied last: whatever else was found, a header that identifies another AI model overrides everything with the one exact warning.
+fn mark_foreign(inv: &mut Inventory) {
+    for f in inv.files.iter_mut() {
+        let Some(i) = f.info.clone() else { continue };
+        let foreign = if f.is_mmproj { i.arch != "clip" || i.projector_type.as_deref().map(|p| p != "gemma3").unwrap_or(false) } else { is_foreign_model(f, &i) };
+        if foreign { f.foreign = true; f.problem = Some(crate::requirements::ONLY_MEDGEMMA.to_string()); f.family = None; }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -253,6 +285,8 @@ pub fn default_choice(inv: &Inventory) -> Option<(Family, Precision)> { variants
 /// Why the folder offers nothing usable (shown in the "Backend model files not found" dialog).
 pub fn explain_empty(inv: &Inventory) -> String {
     let has27 = inv.files.iter().any(|f| !f.is_mmproj && f.family == Some(Family::G27) && !f.text_only && Precision::of_quant(&f.quant).is_some());
+    // another AI model in the folder: the one exact warning, nothing else to read
+    if inv.files.iter().any(|f| f.foreign) && variants(inv).is_empty() { return crate::requirements::ONLY_MEDGEMMA.to_string(); }
     let problems: Vec<String> = inv.files.iter().filter_map(|f| f.problem.as_ref().map(|p| format!("{}: {}", name_of(f), p))).collect();
     if !problems.is_empty() { return format!("The model files in this folder cannot be used - {}", problems.join(" | ")); }
     let projectors: Vec<String> = inv.files.iter().filter(|f| f.is_mmproj && f.problem.is_none()).map(|f| format!("{} is a {} projector", name_of(f),

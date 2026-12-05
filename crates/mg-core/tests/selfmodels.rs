@@ -5,7 +5,7 @@
 use mg_core::{requirements::Precision, select::*, GIB};
 // only the Linux-only module (sparse multi-GB files) below uses these: importing them unconditionally is an "unused import" warning on Windows
 #[cfg(unix)]
-use mg_core::{backend::{prepare_with, Prep}, config::Config, hw::Hardware, requirements::{CPU_UNAVAILABLE, GPU_UNAVAILABLE}};
+use mg_core::{backend::{check_load, prepare_with, revalidate, startup_choices, Prep}, config::Config, hw::Hardware, requirements::{CPU_UNAVAILABLE, GPU_UNAVAILABLE}};
 use std::{fs, path::{Path, PathBuf}};
 
 #[derive(Clone, Copy)]
@@ -151,13 +151,58 @@ fn files_that_are_not_gemma3_are_refused_precisely() {
     let d = tmp("foreign");
     write_gguf(&d.join("mystery.gguf"), &[("general.architecture", V::S("llama")), ("llama.block_count", V::U(62)), ("llama.embedding_length", V::U(5376)), ("general.file_type", V::U(7))]);
     let e = explain_empty(&scan(&d).unwrap());
-    assert!(e.contains("cannot be used") && e.contains("not a Gemma 3"), "{e}");
+    assert_eq!(e, mg_core::requirements::ONLY_MEDGEMMA, "{e}");
     // a projector of another family is not accepted as a MedGemma projector
     let d2 = tmp("qwen");
     write_item(&d2, A8.0, A8.1);
     write_gguf(&d2.join("qwen-vision.gguf"), &[("general.architecture", V::S("clip")), ("clip.projector_type", V::S("qwen2vl")), ("clip.vision.projection_dim", V::U(3584))]);
     let e = explain_empty(&scan(&d2).unwrap());
-    assert!(e.contains("qwen2vl"), "{e}");
+    assert_eq!(e, mg_core::requirements::ONLY_MEDGEMMA, "{e}");
+}
+
+/// THE STRICT RESTRICTION: whatever name it carries, any file whose HEADER says it is another AI model is never offered, and the exact red warning is produced.
+#[test]
+fn other_ai_models_are_never_loadable_and_give_the_exact_warning() {
+    let w = mg_core::requirements::ONLY_MEDGEMMA;
+    assert_eq!(w, "Only medgemma 27 or 4 Billion multimodal in 8 or 16 bit loaded or connected to this app, not other model.");
+    let cases: Vec<(&str, Vec<(&str, V)>)> = vec![
+        // another architecture, even when it is called MedGemma and has MedGemma's geometry
+        ("medgemma-27b-it-Q8_0.gguf", vec![("general.architecture", V::S("llama")), ("llama.block_count", V::U(62)), ("llama.embedding_length", V::U(5376)), ("general.file_type", V::U(7))]),
+        ("qwen2-vl-7b-Q8_0.gguf", vec![("general.architecture", V::S("qwen2vl")), ("qwen2vl.block_count", V::U(28)), ("qwen2vl.embedding_length", V::U(3584)), ("general.file_type", V::U(7))]),
+        // the other Gemma-3 sizes are other models too (1B: 26 layers, 12B: 48 layers), also when misnamed
+        ("medgemma-4b-it-Q8_0.gguf", vec![("general.architecture", V::S("gemma3")), ("gemma3.block_count", V::U(26)), ("gemma3.embedding_length", V::U(1152)), ("general.file_type", V::U(7))]),
+        ("gemma-3-12b-it-Q8_0.gguf", vec![("general.architecture", V::S("gemma3")), ("gemma3.block_count", V::U(48)), ("gemma3.embedding_length", V::U(3840)), ("general.file_type", V::U(7))]),
+        // a Gemma-3 file with its own geometry that does NOT claim to be MedGemma
+        ("my-assistant-Q8_0.gguf", vec![("general.architecture", V::S("gemma3")), ("gemma3.block_count", V::U(20)), ("gemma3.embedding_length", V::U(1000)), ("general.file_type", V::U(7))]),
+    ];
+    for (i, (name, kv)) in cases.iter().enumerate() {
+        let d = tmp(&format!("foreign_case{i}"));
+        write_gguf(&d.join(name), kv);
+        let inv = scan(&d).unwrap();
+        assert!(variants(&inv).is_empty(), "{name} must not be offered");
+        for fam in [Family::G4, Family::G27] { for prec in [Precision::Bit8, Precision::Bit16] { assert!(find(&inv, fam, prec).is_none(), "{name}"); } }
+        assert_eq!(inv.foreign_names(), vec![name.to_string()], "{name} is reported as another model");
+        assert_eq!(explain_empty(&inv), w, "{name}");
+    }
+}
+
+#[test]
+fn a_foreign_model_next_to_real_medgemma_files_is_ignored_but_reported() {
+    let (d, _) = folder("mixed", &[A8, AV, B8, BV]);
+    write_gguf(&d.join("llama-3-8b-Q8_0.gguf"), &[("general.architecture", V::S("llama")), ("llama.block_count", V::U(32)), ("llama.embedding_length", V::U(4096)), ("general.file_type", V::U(7))]);
+    let inv = scan(&d).unwrap();
+    assert_eq!(variants(&inv).len(), 2, "the MedGemma files stay usable");
+    assert_eq!(inv.foreign_names(), vec!["llama-3-8b-Q8_0.gguf".to_string()]);
+    assert!(inv.files.iter().filter(|f| f.foreign).all(|f| f.family.is_none() && f.problem.as_deref() == Some(mg_core::requirements::ONLY_MEDGEMMA)));
+}
+
+#[test]
+fn the_tiny_ci_model_is_accepted_only_because_it_claims_to_be_medgemma_4b() {
+    let t = tmp("tinyci"); let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/tiny-gemma3.gguf");
+    fs::copy(&data, t.join("medgemma-4b-it-F32.gguf")).unwrap();
+    assert_eq!(variants(&scan(&t).unwrap()).len(), 1);
+    let t2 = tmp("tinyci_unnamed"); fs::copy(&data, t2.join("some-model-F32.gguf")).unwrap();
+    assert!(variants(&scan(&t2).unwrap()).is_empty(), "the same file without the MedGemma claim is not accepted");
 }
 
 /// A converter (convert_hf_to_gguf --outtype f16 / q8_0 / bf16, or a custom export) may leave `general.file_type` out. The tensor table
@@ -384,7 +429,7 @@ fn the_health_report_names_incomplete_wrong_and_unreadable_files() {
     let find = |name: &str| (0..3).find(|n| h[&format!("HEALTH.file.{n}.name")] == name).unwrap();
     let (a, b, c) = (find("cut-off.gguf"), find("llama.gguf"), find("garbage.gguf"));
     assert!(h[&format!("HEALTH.file.{a}.detail")].contains("INCOMPLETE")); assert_eq!(h[&format!("HEALTH.file.{a}.state")], "bad");
-    assert!(h[&format!("HEALTH.file.{b}.detail")].contains("not a Gemma 3")); assert_eq!(h[&format!("HEALTH.file.{b}.state")], "bad");
+    assert!(h[&format!("HEALTH.file.{b}.detail")].contains("Only medgemma 27 or 4 Billion multimodal")); assert_eq!(h[&format!("HEALTH.file.{b}.state")], "bad");
     assert_eq!(h[&format!("HEALTH.file.{c}.header")], "unreadable"); assert!(h[&format!("HEALTH.file.{c}.detail")].contains("cannot read the GGUF header"));
     assert_eq!(h["HEALTH.family.4B"], "broken");
 }
@@ -459,6 +504,57 @@ mod prepare {
         assert_eq!(blocked(prepare_with(&cfg(&d, "cpu", "4b", "8bit"), &hw(32, 24, true), &engines(false, true))), CPU_UNAVAILABLE);          // CPU engine missing
         let (_, c, _) = prepare_with(&cfg(&d, "gpu", "4b", "8bit"), &hw(32, 24, true), &engines(true, true)).unwrap(); assert_eq!(c, Compute::Gpu);
         assert_eq!(GPU_UNAVAILABLE, "GPU is not available in Current System"); assert_eq!(CPU_UNAVAILABLE, "CPU is not available in Current System");
+    }
+    #[test]
+    fn two_models_at_once_are_allowed_only_with_the_summed_memory_and_each_has_its_own_precision() {
+        let d = real_sizes("dual", &[A8, A16, AV, B8, B16, BV]); let e = engines(true, false); let c = cfg(&d, "cpu", "", "");
+        let resident = [(Family::G27, Precision::Bit8)];
+        // 27B 8-bit (64) + 4B 16-bit (24) = 88 GB
+        let r = check_load(&c, &hw(80, 0, false), &e, Family::G4, Precision::Bit16, &resident);
+        let m = blocked(r.map(|(p, c)| (p, c, String::new()))); assert!(m.contains("88 GB") && m.contains("Unload the other model first"), "{m}");
+        let (p, _) = check_load(&c, &hw(96, 0, false), &e, Family::G4, Precision::Bit16, &resident).unwrap();
+        assert_eq!((p.family, p.precision), (Family::G4, Precision::Bit16));
+        // the two models choose their precision independently
+        // 27B 16-bit (96) + 4B 8-bit (12) = 108 GB: 96 is not enough, 108 is - the two precisions are chosen independently
+        assert!(check_load(&c, &hw(96, 0, false), &e, Family::G4, Precision::Bit8, &[(Family::G27, Precision::Bit16)]).is_err());
+        let (q, _) = check_load(&c, &hw(108, 0, false), &e, Family::G4, Precision::Bit8, &[(Family::G27, Precision::Bit16)]).unwrap();
+        assert_eq!((q.family, q.precision), (Family::G4, Precision::Bit8));
+    }
+    #[test]
+    fn start_up_loads_what_was_loaded_last_time_and_asks_when_both_models_exist_and_nothing_is_remembered() {
+        let d = real_sizes("startup", &[A8, AV, B8, BV]); let inv = scan(&d).unwrap();
+        let mut c = cfg(&d, "cpu", "", "");
+        assert!(startup_choices(&c, &inv).is_empty(), "both models present, nothing remembered: the Model Selection dialog asks");
+        c.loaded = vec!["27b:8bit".into(), "4b:8bit".into()]; c.model = "4b".into();
+        assert_eq!(startup_choices(&c, &inv), vec![(Family::G4, Precision::Bit8), (Family::G27, Precision::Bit8)], "both come back, the active one first");
+        c.loaded = vec!["27b:16bit".into()]; c.model = String::new();
+        assert!(startup_choices(&c, &inv).is_empty(), "a remembered variant that is no longer in the folder is not loaded");
+        c.loaded = vec![]; c.model = "27b".into(); c.quant = "8bit".into();
+        assert_eq!(startup_choices(&c, &inv), vec![(Family::G27, Precision::Bit8)]);
+        let only4 = real_sizes("startup4", &[B8, B16, BV]); let i4 = scan(&only4).unwrap();
+        assert_eq!(startup_choices(&cfg(&only4, "cpu", "", ""), &i4), vec![(Family::G4, Precision::Bit8)], "a single model family needs no dialog");
+    }
+    #[test]
+    fn the_files_are_validated_again_right_before_the_engine_starts() {
+        let d = real_sizes("reval", &[B8, BV]); let e = engines(true, false);
+        let (plan, _) = check_load(&cfg(&d, "cpu", "", ""), &hw(32, 0, false), &e, Family::G4, Precision::Bit8, &[]).unwrap();
+        assert!(revalidate(&d, &plan).is_ok());
+        // the file is swapped for another AI model between the check and the start
+        write_gguf_llama(&d.join(B8.0));
+        let m = revalidate(&d, &plan).unwrap_err(); assert_eq!(m, mg_core::requirements::ONLY_MEDGEMMA);
+        fs::remove_file(d.join(B8.0)).unwrap();
+        assert!(revalidate(&d, &plan).unwrap_err().contains("changed"));
+    }
+    fn write_gguf_llama(p: &Path) {
+        super::write_gguf(p, &[("general.architecture", super::V::S("llama")), ("llama.block_count", super::V::U(34)), ("llama.embedding_length", super::V::U(2560)), ("general.file_type", super::V::U(7))]);
+        fs::OpenOptions::new().write(true).open(p).unwrap().set_len(5 * GIB).unwrap();
+    }
+    #[test]
+    fn a_non_medgemma_model_in_the_folder_blocks_with_the_exact_warning() {
+        let d = tmp("onlyforeign"); super::write_gguf(&d.join("llama-3-8b-Q8_0.gguf"), &[("general.architecture", super::V::S("llama")), ("llama.block_count", super::V::U(32)), ("llama.embedding_length", super::V::U(4096)), ("general.file_type", super::V::U(7))]);
+        let e = engines(true, false);
+        let r = check_load(&cfg(&d, "cpu", "4b", "8bit"), &hw(64, 0, false), &e, Family::G4, Precision::Bit8, &[]);
+        match r { Err(Prep::Blocked(m)) => assert_eq!(m, mg_core::requirements::ONLY_MEDGEMMA), other => panic!("{:?}", other.err()) }
     }
     #[test]
     fn options_report_requirement_and_presence_for_the_menu() {

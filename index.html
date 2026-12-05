@@ -16,6 +16,7 @@
       </nav>
       <div class="hdr-right">
         <span class="pill offline" title="Everything runs on this computer. The only network request the app can make is the optional update check (Help > Check for Updates)."><svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M12 2a5 5 0 0 0-5 5v3H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8a2 2 0 0 0-2-2h-1V7a5 5 0 0 0-5-5zm-3 8V7a3 3 0 0 1 6 0v3H9z"/></svg> Offline &middot; private</span>
+        <div id="msel-wrap" class="msel-wrap" hidden><button id="msel" class="msel" aria-haspopup="true" aria-expanded="false" title="Choose which MedGemma model answers (shown because both 27B and 4B are available)">Model Selection ▾</button><div id="msel-pop" class="msel-pop" hidden></div></div>
         <select id="mem" class="mem" title="Memory mode: when the model is unloaded from RAM" aria-label="Memory mode">
           <option value="9999">Keep model loaded</option>
           <option value="5">Free RAM after 5 min idle</option>

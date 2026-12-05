@@ -76,8 +76,60 @@ pub fn options(inv: Option<&Inventory>, hw: &Hardware) -> Vec<OptionInfo> {
     }).collect()
 }
 
-/// Validate the saved folder and the user's pick and decide what to load *right now*. Nothing here depends on free RAM: the only memory rule is the
-/// fixed requirement table (installed RAM), and a pick that fails it is refused with a red warning instead of being replaced by another one.
+/// Everything that must hold before ONE model (family + precision) may be started. Nothing here depends on free RAM: only the fixed requirement table
+/// (installed RAM; the SUM of both requirements when another model is already resident), the processor, and a FRESH scan of the folder - so the header of
+/// the file is validated again at the moment of loading (a file swapped since the last look is judged as it is now, and anything that is not MedGemma
+/// 27B / 4B is refused with `ONLY_MEDGEMMA`).
+pub fn check_load(cfg: &Config, hw: &Hardware, engine_root: &Path, fam: Family, prec: Precision, resident: &[(Family, Precision)]) -> Result<(Plan, Compute), Prep> {
+    if hw.total_ram < MIN_TOTAL_RAM {
+        return Err(Prep::Error("This computer has less than 4 GB of installed RAM, which is below the minimum requirement.".into()));
+    }
+    let dir = cfg.model_path();
+    if cfg.model_dir.trim().is_empty() || !dir.is_dir() { return Err(Prep::NeedFolder(MSG_NOT_FOUND.into())); }
+    let inv = scan(&dir).map_err(|_| Prep::NeedFolder(MSG_NOT_FOUND.into()))?;
+    if !inv.files.iter().any(|f| !f.is_mmproj) { return Err(Prep::NeedFolder(MSG_NOT_FOUND.into())); }
+    let compute = Compute::parse(&cfg.compute);
+    if !processor_available(compute, hw, engine_root) { return Err(Prep::Blocked(processor_warning(compute).into())); }
+    if let Some(w) = memory_warning(fam, prec, hw) { return Err(Prep::Blocked(w)); }
+    if let Some(w) = combined_memory_warning(resident, (fam, prec), hw) { return Err(Prep::Blocked(w)); }
+    match find(&inv, fam, prec) {
+        Some(p) => Ok((p, compute)),
+        None if inv.files.iter().any(|f| f.foreign) && variants(&inv).is_empty() => Err(Prep::Blocked(ONLY_MEDGEMMA.into())),
+        None => Err(Prep::Blocked(format!("{} was not found in the model folder. Choose another variant in the Model menu or select another model folder (8-bit / 16-bit files of the right family are needed; 27B also needs its own mmproj file).", choice_label(fam, prec)))),
+    }
+}
+
+/// Which models are loaded at start-up: the ones that were loaded last time (still present and valid); else the saved pick; else - only when the folder
+/// holds a SINGLE model family - its first variant. With both families present and nothing remembered the list is empty: the Model Selection dialog asks.
+pub fn startup_choices(cfg: &Config, inv: &Inventory) -> Vec<(Family, Precision)> {
+    let present = |c: &(Family, Precision)| find(inv, c.0, c.1).is_some();
+    let mut out: Vec<(Family, Precision)> = vec![];
+    for c in cfg.loaded.iter().filter_map(|k| parse_choice_key(k)) { if present(&c) && !out.iter().any(|o| o.0 == c.0) { out.push(c); } }
+    if out.is_empty() {
+        if let (Some(f), Some(p)) = (Family::parse(&cfg.model), Precision::parse(&cfg.quant)) { if present(&(f, p)) { out.push((f, p)); } }
+    }
+    if out.is_empty() {
+        let vs = variants(inv);
+        let both = vs.iter().any(|v| v.family == Family::G4) && vs.iter().any(|v| v.family == Family::G27);
+        if !both { if let Some(c) = default_choice(inv) { out.push(c); } }
+    }
+    // the remembered model that was active last time comes first (it is the one the chat uses)
+    if let Some(f) = Family::parse(&cfg.model) { if let Some(i) = out.iter().position(|c| c.0 == f) { let c = out.remove(i); out.insert(0, c); } }
+    out
+}
+
+/// Last look at the files right before the engine is started (the scan above may be minutes old if the user was deciding in a dialog, or the model
+/// waited for another one to finish loading): the same file must still be there, the same size, still MedGemma.
+pub fn revalidate(model_dir: &Path, plan: &Plan) -> Result<(), String> {
+    let inv = scan(model_dir).map_err(|_| MSG_NOT_FOUND.to_string())?;
+    match find(&inv, plan.family, plan.precision) {
+        Some(p) if p.model == plan.model && p.model_bytes == plan.model_bytes && p.mmproj == plan.mmproj => Ok(()),
+        _ if inv.files.iter().any(|f| f.foreign && f.path == plan.model) => Err(ONLY_MEDGEMMA.to_string()),
+        _ => Err("The model files changed while loading (moved, replaced or incomplete). Select the model again.".to_string()),
+    }
+}
+
+/// Validate the saved folder and the user's pick and decide what to load *right now* (the single-model start-up path; kept for the tests and tools).
 pub fn prepare_with(cfg: &Config, hw: &Hardware, engine_root: &Path) -> Result<(Plan, Compute, String), Prep> {
     if hw.total_ram < MIN_TOTAL_RAM {
         return Err(Prep::Error("This computer has less than 4 GB of installed RAM, which is below the minimum requirement.".into()));
@@ -87,14 +139,7 @@ pub fn prepare_with(cfg: &Config, hw: &Hardware, engine_root: &Path) -> Result<(
     let inv = scan(&dir).map_err(|_| Prep::NeedFolder(MSG_NOT_FOUND.into()))?;
     if !inv.files.iter().any(|f| !f.is_mmproj) { return Err(Prep::NeedFolder(MSG_NOT_FOUND.into())); }
     let Some((fam, prec)) = selected_choice(cfg, &inv) else { return Err(Prep::NeedFolder(format!("{MSG_NOT_FOUND}. {}", explain_empty(&inv)))); };
-
-    let compute = Compute::parse(&cfg.compute);
-    if !processor_available(compute, hw, engine_root) { return Err(Prep::Blocked(processor_warning(compute).into())); }
-    if let Some(w) = memory_warning(fam, prec, hw) { return Err(Prep::Blocked(w)); }
-    match find(&inv, fam, prec) {
-        Some(p) => Ok((p, compute, String::new())),
-        None => Err(Prep::Blocked(format!("{} was not found in the model folder. Choose another variant in the Model menu or select another model folder (File 8-bit / 16-bit files of the right family are needed; 27B also needs its own mmproj file).", choice_label(fam, prec)))),
-    }
+    check_load(cfg, hw, engine_root, fam, prec, &[]).map(|(p, c)| (p, c, String::new()))
 }
 
 pub struct Launched { pub child: Child, pub port: u16 }

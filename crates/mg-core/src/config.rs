@@ -16,6 +16,10 @@ pub struct Config {
     /// The model the user picked in the Model menu: "4b" or "27b" (empty = not chosen yet: the first variant present in the folder is used).
     #[serde(default)]
     pub model: String,
+    /// Models that were LOADED when the app last ran, as "27b:8bit" / "4b:16bit" (at most one per model). They are loaded again at the next start;
+    /// an explicit Unload removes the entry, and unloading the last one clears the pick too (the Model Selection dialog then asks again).
+    #[serde(default)]
+    pub loaded: Vec<String>,
     /// The precision the user picked: "8bit" or "16bit" (empty = not chosen yet).
     #[serde(default)]
     pub quant: String,
@@ -31,7 +35,7 @@ fn default_idle() -> u32 { 5 }
 fn default_compute() -> String { "cpu".into() }
 fn default_true() -> bool { true }
 
-impl Default for Config { fn default() -> Self { Config { compute: default_compute(), model_dir: String::new(), idle_minutes: default_idle(), model: String::new(), quant: String::new(), check_updates: true, seed: String::new() } } }
+impl Default for Config { fn default() -> Self { Config { compute: default_compute(), model_dir: String::new(), idle_minutes: default_idle(), model: String::new(), quant: String::new(), loaded: Vec::new(), check_updates: true, seed: String::new() } } }
 
 impl Config {
     pub fn parse(s: &str) -> Option<Config> {
@@ -48,7 +52,7 @@ impl Config {
         let seed = seed_raw.and_then(Config::parse);
         match (user, seed) {
             (Some(u), Some(s)) if !u.seed.is_empty() && u.seed != stamp =>
-                Config { compute: s.compute, model_dir: s.model_dir, model: String::new(), quant: String::new(), idle_minutes: u.idle_minutes, check_updates: u.check_updates, seed: stamp },
+                Config { compute: s.compute, model_dir: s.model_dir, model: String::new(), quant: String::new(), loaded: Vec::new(), idle_minutes: u.idle_minutes, check_updates: u.check_updates, seed: stamp },
             (Some(mut u), _) => { if u.seed.is_empty() { u.seed = stamp; } u }
             (None, Some(mut s)) => { s.seed = stamp; s }
             (None, None) => Config::default(),
@@ -69,7 +73,7 @@ mod tests {
     use super::*;
     const INSTALL_A: &str = r#"{"compute":"cpu","model_dir":"D:\\Models"}"#;
     const INSTALL_B: &str = r#"{"compute":"gpu","model_dir":"E:\\NewModels"}"#;
-    fn user(seed: &str) -> Config { Config { compute: "cpu".into(), model_dir: "F:\\Relinked".into(), idle_minutes: 30, model: "27b".into(), quant: "8bit".into(), check_updates: true, seed: seed.into() } }
+    fn user(seed: &str) -> Config { Config { compute: "cpu".into(), model_dir: "F:\\Relinked".into(), idle_minutes: 30, model: "27b".into(), quant: "8bit".into(), loaded: vec![], check_updates: true, seed: seed.into() } }
 
     #[test] fn no_user_settings_use_the_installer_and_remember_it() {
         let c = Config::resolve(None, Some(INSTALL_A));

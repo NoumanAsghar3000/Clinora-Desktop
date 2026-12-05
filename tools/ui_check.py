@@ -106,7 +106,7 @@ cards = lambda: len(drv.find_elements(By.CSS_SELECTOR, ".sec"))
 
 try:
     # ---- 1. missing / unusable model folder -> dialog with reason, then re-link
-    open_("scenario=relink")
+    open_("scenario=relink&present=4b8bit,4b16bit")
     wait(lambda: "Backend model files not found" in drv.find_element(By.ID, "gate-body").text, 15, "relink dialog")
     t = drv.find_element(By.ID, "gate-body").text
     check("re-link dialog: 'Backend model files not found'", True); check("dialog shows last path", "D:\\models-old" in t)
@@ -117,7 +117,7 @@ try:
     check("after re-link the model loads and chat unlocks", "MedGemma" in drv.find_element(By.ID, "badge").text, drv.find_element(By.ID, "badge").text)
 
     # ---- 2. menu bar (64 GB computer)
-    open_("scenario=ready&ram=64"); wait(lambda: "MedGemma" in drv.find_element(By.ID, "badge").text, 15, "ready badge")
+    open_("scenario=ready&ram=64&loaded=4b8bit"); wait(lambda: "MedGemma" in drv.find_element(By.ID, "badge").text, 15, "ready badge")
     check("menu bar: File / Model / Help", [b.text for b in drv.find_elements(By.CSS_SELECTOR, ".mb-btn")] == ["File", "Model", "Help"])
     check("offline/private indicator visible", "Offline" in drv.find_element(By.CSS_SELECTOR, ".pill.offline").text)
     menu("file"); t = text("#dd-file")
@@ -126,30 +126,68 @@ try:
     menu("model"); t = text("#dd-model")
     check("Model menu: Select Model (4B/27B), Select Quantization (8/16-bit), CPU/GPU, Change Model Folder",
           all(x in t for x in ("MedGemma 4B", "MedGemma 27B", "8-bit", "16-bit", "CPU", "GPU", "Change Model Folder")), t.replace("\n", " | ")[:300]); shot("02-model-menu")
-    check("64 GB: 27B 8-bit selectable, 27B 16-bit (96 GB) disabled with its requirement", item("model", "27b").get_attribute("disabled") is None and item("quant", "16bit").get_attribute("disabled") is None)
-    pick("model", "27b"); wait(lambda: "27B" in drv.find_element(By.ID, "badge").text, 15, "27B loaded")
-    menu("model"); check("on 27B the 16-bit choice needs 96 GB: disabled, red reason", item("quant", "16bit").get_attribute("disabled") is not None and "Needs 96 GB" in text("#dd-model") and drv.find_elements(By.CSS_SELECTOR, "#dd-model small.red"), text("#dd-model")[:200])
+    check("64 GB with 4B loaded: 27B is disabled (both models need 76 GB) and 16-bit is disabled (unload first)", item("model", "27b").get_attribute("disabled") is not None and item("quant", "16bit").get_attribute("disabled") is not None and "76 GB" in text("#dd-model"), text("#dd-model")[:250])
+    pick("unload", "4b")
+    wait(lambda: not hidden("gate") and "Model Selection" in text("#gate-body"), 10, "Model Selection dialog after unloading the last model")
+    check("after unloading the LAST model the Model Selection dialog is shown (nothing connected)", "no model connected" in text("#badge").lower() and drv.find_element(By.ID, "send").get_attribute("disabled") is not None); shot("02a-model-selection")
+    drv.find_element(By.CSS_SELECTOR, '#gate-body button[data-ms="load"][data-model="27b"][data-quant="8bit"]').click()
+    wait(lambda: "27B" in drv.find_element(By.ID, "badge").text, 15, "27B loaded from the dialog")
+    menu("model"); check("27B loaded in 8-bit: 16-bit is disabled with the unload-first reason", item("quant", "16bit").get_attribute("disabled") is not None and ("Unload it first" in text("#dd-model") or "Needs 96 GB" in text("#dd-model")) and drv.find_elements(By.CSS_SELECTOR, "#dd-model small"), text("#dd-model")[:200])
     check("minimum-memory table lists 12 / 24 / 64 / 96 GB", all(x in text("#dd-model") for x in ("12 GB", "24 GB", "64 GB", "96 GB")))
     drv.find_element(By.TAG_NAME, "body").send_keys(Keys.ESCAPE)
     menu("help"); t = text("#dd-help"); check("Help menu: Check for Updates, About Clinora", "Check for Updates" in t and "About Clinora" in t)
     pick("about"); time.sleep(0.3); check("About Clinora shows version and the offline note", "1.1.0" in text("#info-body") and "offline" in text("#info-body").lower()); shot("02b-about")
     drv.find_element(By.CSS_SELECTOR, "#info-btns button").click()
 
+    # ---- 2b. TWO models: Model Selection dialog, Model Selection control (only when both are available), independent precisions, unload rules, MedGemma-only warning
+    ONLY = "Only medgemma 27 or 4 Billion multimodal in 8 or 16 bit loaded or connected to this app, not other model."
+    msel_visible = lambda: not hidden("msel-wrap")
+    def msel_open():
+        if js("return document.getElementById('msel-pop').hidden"): drv.find_element(By.ID, "msel").click(); time.sleep(0.2)
+    def ms_btn(where, kind, model, quant=None):
+        sel = f'{where} button[data-ms="{kind}"][data-model="{model}"]' + (f'[data-quant="{quant}"]' if quant else "")
+        return drv.find_element(By.CSS_SELECTOR, sel)
+    st_ = lambda: js("return window.__base()")
+    open_("scenario=ready&ram=128")
+    check("both models present + nothing remembered: Model Selection dialog until a model is selected", not hidden("gate") and "Model Selection" in text("#gate-body") and "no model connected" in text("#badge").lower() and not msel_visible(), text("#badge"))
+    check("dialog offers 8-bit and 16-bit for both models", len(drv.find_elements(By.CSS_SELECTOR, '#gate-body button[data-ms="load"]')) == 4)
+    ms_btn("#gate-body", "load", "27b", "8bit").click(); wait(lambda: "27B" in drv.find_element(By.ID, "badge").text and hidden("gate"), 15, "27B loaded")
+    check("the Model Selection control appears once both models are available", msel_visible()); shot("02c-msel-control")
+    msel_open(); t = text("#msel-pop")
+    check("27B loaded 8-bit: 'Load 16-bit' for 27B is disabled with 'unload it first'", ms_btn("#msel-pop", "load", "27b", "16bit").get_attribute("disabled") is not None and "Unload it first" in t, t.replace("\n", " | ")[:200])
+    ms_btn("#msel-pop", "load", "4b", "16bit").click(); wait(lambda: len(st_()["loaded"]) == 2 and st_()["state"] == "ready", 15, "4B 16-bit loaded next to 27B 8-bit")
+    check("27B 8-bit and 4B 16-bit are loaded together (independent precisions)", {(l["model"], l["quant"]) for l in st_()["loaded"]} == {("27b", "8bit"), ("4b", "16bit")} and "+1 loaded" in text("#badge"), text("#badge"))
+    msel_open(); ms_btn("#msel-pop", "use", "27b").click(); time.sleep(0.4); check("'Use' switches the active model without loading anything", st_()["active"] == "27b")
+    msel_open(); ms_btn("#msel-pop", "unload", "27b").click(); time.sleep(0.4); check("unloading 27B keeps 4B loaded and active", len(st_()["loaded"]) == 1 and st_()["active"] == "4b")
+    drv.find_element(By.TAG_NAME, "body").send_keys(Keys.ESCAPE); menu("model")
+    check("4B is loaded in 16-bit: switching to 8-bit directly is refused (disabled, unload first)", item("quant", "8bit").get_attribute("disabled") is not None and "Unload it first" in text("#dd-model"))
+    pick("unload", "4b"); wait(lambda: not hidden("gate") and "Model Selection" in text("#gate-body"), 10, "dialog again")
+    check("unloading the last model brings the Model Selection dialog back", drv.find_element(By.ID, "send").get_attribute("disabled") is not None)
+    ms_btn("#gate-body", "load", "4b", "8bit").click(); wait(lambda: hidden("gate") and "4B" in text("#badge"), 15, "4B 8-bit")
+    open_("scenario=ready&ram=64&present=4b8bit,4b16bit")
+    check("only one model family present: it loads by itself and there is NO Model Selection control", hidden("gate") and "4B" in text("#badge") and not msel_visible(), text("#badge"))
+    open_("scenario=ready&ram=80&loaded=27b8bit"); msel_open()
+    check("80 GB with 27B 8-bit loaded: 4B 16-bit is refused (both need 88 GB), in red", ms_btn("#msel-pop", "load", "4b", "16bit").get_attribute("disabled") is not None and "88 GB" in text("#msel-pop") and drv.find_elements(By.CSS_SELECTOR, "#msel-pop small.red"))
+    open_("scenario=ready&ram=64&loaded=4b8bit&foreign=1")
+    check("another AI model in the folder: the EXACT red warning and its file name", ONLY in text("#warn") and "llama-3-8b" in text("#warn"), text("#warn")); shot("02d-only-medgemma")
+    open_("scenario=relink&pick=foreign"); drv.find_element(By.ID, "g-pick").click(); time.sleep(0.5)
+    check("choosing a folder that holds another AI model shows the exact warning", ONLY in text("#gate-err"), text("#gate-err"))
+
     # ---- 3. red hardware / memory warnings
-    open_("scenario=ready&ram=16"); menu("model")
-    check("16 GB: 27B disabled ('Needs 64 GB') and 4B 16-bit disabled ('Needs 24 GB')", item("model", "27b").get_attribute("disabled") is not None and item("quant", "16bit").get_attribute("disabled") is not None and "Needs 64 GB" in text("#dd-model") and "Needs 24 GB" in text("#dd-model")); shot("03-memory-menu")
+    open_("scenario=ready&ram=16&loaded=4b8bit"); menu("model")
+    check("16 GB: 27B disabled ('Needs 64 GB'); 4B 16-bit disabled because 4B is loaded in 8-bit (unload first)", item("model", "27b").get_attribute("disabled") is not None and item("quant", "16bit").get_attribute("disabled") is not None and "Needs 64 GB" in text("#dd-model") and "Unload it first" in text("#dd-model")); shot("03-memory-menu")
     drv.find_element(By.TAG_NAME, "body").send_keys(Keys.ESCAPE)
-    open_("scenario=ready&ram=8")
+    open_("scenario=ready&ram=8&loaded=4b8bit")
     check("8 GB: red warning 'needs at least 12 GB' and sending disabled", "needs at least 12 GB" in text("#warn") and drv.find_element(By.ID, "send").get_attribute("disabled") is not None, text("#warn")); shot("03b-red-warning")
     check("a failed requirement is a warning, not a dead end (no blocking dialog)", hidden("gate"))
-    open_("scenario=ready&ram=64&gpu=0"); menu("model")
+    open_("scenario=ready&ram=64&gpu=0&loaded=4b8bit"); menu("model")
     check("no GPU: 'GPU is not available in Current System' in red, GPU item disabled", "GPU is not available in Current System" in text("#dd-model") and item("compute", "gpu").get_attribute("disabled") is not None)
     drv.find_element(By.TAG_NAME, "body").send_keys(Keys.ESCAPE)
-    open_("scenario=ready&ram=64&cpu=0")
+    open_("scenario=ready&ram=64&cpu=0&loaded=4b8bit")
     check("no CPU: red banner 'CPU is not available in Current System'", "CPU is not available in Current System" in text("#warn"), text("#warn")); shot("03c-no-cpu")
 
     # ---- 4. OUTPUT RULES
-    open_("scenario=ready&ram=64"); wait(lambda: "MedGemma" in drv.find_element(By.ID, "badge").text, 15, "ready")
+    open_("scenario=ready&ram=64&loaded=4b8bit"); wait(lambda: "MedGemma" in drv.find_element(By.ID, "badge").text, 15, "ready")
     drv.find_elements(By.CSS_SELECTOR, ".starter")[2].click(); drv.find_element(By.ID, "input").clear()
     send("What does a fasting glucose of 101 mean?")
     check("RULE 1 text only: normal direct answer (plain prompt, no report cards)", sys_plain() and cards() == 0 and "prediabetes" in text(".msg.assistant"), text(".msg.assistant")[:100]); shot("04-plain-answer")
@@ -181,7 +219,7 @@ try:
     wait(lambda: hidden("case"), 15, "report dialog closes itself after saving")
 
     # ---- 6. every image format + PDFs from different producers
-    open_("scenario=ready&ram=64"); wait(lambda: "MedGemma" in drv.find_element(By.ID, "badge").text, 15, "ready")
+    open_("scenario=ready&ram=64&loaded=4b8bit"); wait(lambda: "MedGemma" in drv.find_element(By.ID, "badge").text, 15, "ready")
     for n in [f"color.{e}" for e in FORMATS] + ["color.svg", "color.ico", "photo.dat"]:
         attach([n]); c = chips()[0]; check(f"image format {n}", c["img"] and not c["err"], c["t"]); clear_chips()
     for n, what, okf in (("damaged.pdf", "PDF with a damaged cross-reference table is repaired", lambda c: not c["err"]),
@@ -201,7 +239,7 @@ try:
         check("camera: capture attaches a photo chip", False, e); js("document.getElementById('cam').hidden=true")
 
     # ---- 7. updates
-    open_("scenario=ready&update=bar"); wait(lambda: not hidden("update"), 10, "update notice")
+    open_("scenario=ready&update=bar&loaded=4b8bit"); wait(lambda: not hidden("update"), 10, "update notice")
     check("in-app notice: new version available", "1.2.0" in text("#update"), text("#update")); shot("07-update-notice")
     drv.find_element(By.ID, "up-go").click(); time.sleep(0.3)
     check("notice details: release notes and the file for this computer", "Faster PDF reading" in text("#info-body") and "Clinora_1.2.0_amd64.deb" in text("#info-body"))
@@ -209,10 +247,10 @@ try:
     check("'Open download page' asks the shell to open the release URL", js("return window.__opened") == "https://github.com/NoumanAsghar3000/Clinora-Desktop/releases/tag/v1.2.0")
     drv.find_element(By.ID, "up-no").click(); check("Dismiss hides the notice", hidden("update"))
     for qs, want in (("update=none", "up to date"), ("update=err", "Could not reach GitHub"), ("update=yes", "1.2.0")):
-        open_("scenario=ready&" + qs); menu("help"); pick("check-updates"); time.sleep(0.6); check(f"Help > Check for Updates ({qs})", want.lower() in text("#info").lower(), text("#info")[:120]); drv.find_element(By.CSS_SELECTOR, "#info-btns button").click()
+        open_("scenario=ready&loaded=4b8bit&" + qs); menu("help"); pick("check-updates"); time.sleep(0.6); check(f"Help > Check for Updates ({qs})", want.lower() in text("#info").lower(), text("#info")[:120]); drv.find_element(By.CSS_SELECTOR, "#info-btns button").click()
 
     # ---- 8. theme, New Case, Exit
-    open_("scenario=ready&ram=64"); wait(lambda: "MedGemma" in drv.find_element(By.ID, "badge").text, 15, "ready")
+    open_("scenario=ready&ram=64&loaded=4b8bit"); wait(lambda: "MedGemma" in drv.find_element(By.ID, "badge").text, 15, "ready")
     drv.find_element(By.ID, "theme").click(); time.sleep(0.3)
     check("theme toggle switches theme", js("return document.documentElement.dataset.theme") in ("dark", "light")); shot("08-theme")
     drv.find_element(By.ID, "input").send_keys("hello"); send(); menu("file"); pick("new-case"); time.sleep(0.4)
