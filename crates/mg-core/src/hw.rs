@@ -18,6 +18,18 @@ pub struct Hardware {
 
 pub const MIN_VRAM: u64 = 2 * GIB;
 
+/// RAM that is free RIGHT NOW (bytes): Windows GlobalMemoryStatusEx ullAvailPhys, Linux /proc/meminfo MemAvailable. Cheap; used to judge loading a second model.
+#[cfg(windows)]
+pub fn free_ram() -> u64 {
+    use windows::Win32::System::SystemInformation::*;
+    unsafe {
+        let mut ms = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+        if GlobalMemoryStatusEx(&mut ms).is_ok() { ms.ullAvailPhys } else { 0 }
+    }
+}
+#[cfg(not(windows))]
+pub fn free_ram() -> u64 { std::fs::read_to_string("/proc/meminfo").map(|s| parse_meminfo(&s).1).unwrap_or(0) }
+
 #[cfg(windows)]
 pub fn detect() -> Hardware {
     use windows::core::w;

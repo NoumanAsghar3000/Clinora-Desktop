@@ -12,7 +12,7 @@ import { buildReportPdf, isStructured, parseSections, type ReportFile } from "./
 interface Status { state: "need_model_folder" | "need_model_selection" | "loading" | "ready" | "idle" | "blocked" | "error"; message: string; model_dir: string; compute: string;
   model: string; quant: string; family: string; multimodal: boolean; ctx: number; note: string; idle_minutes: number; model_file: string;
   loaded: Loaded[]; active: string; rejected: string[];
-  sel_model: string; sel_quant: string; total_gb: number; cpu_available: boolean; gpu_available: boolean; warnings: string[]; options: Option[];
+  sel_model: string; sel_quant: string; total_gb: number; free_gb: number; cpu_available: boolean; gpu_available: boolean; warnings: string[]; options: Option[];
   platform: string; version: string; seq?: number }
 interface UpdateInfo { available: boolean; current: string; latest: string; url: string; notes: string; asset: string }
 
@@ -119,19 +119,19 @@ function buildMenus() {
     { act: "about", label: "About Clinora", kind: "action" },
   ]));
   // ----- Model menu
-  const sd = st; const total = sd?.total_gb ?? 0; const opts = sd?.options ?? []; const loaded = sd?.loaded ?? [];
+  const sd = st; const total = sd?.total_gb ?? 0; const free = sd?.free_gb ?? 0; const opts = sd?.options ?? []; const loaded = sd?.loaded ?? [];
   const known = !!sd && sd.state !== "need_model_folder" && opts.some((o) => o.installed);
   const curM = (sd?.active || sd?.sel_model || "") as string; const curQ = sd?.sel_quant ?? "";
   const rows: (Item | "sep" | { label: string } | { req: string; bad: boolean })[] = [{ label: "Select Model" }];
   for (const m of FAMILIES) {
-    const q = bestQuant(opts, loaded, total, m, curQ || "8bit"); const here = loaded.find((l) => l.model === m);
-    const c = q ? choiceState(opts, loaded, total, m, q) : { action: "none" as const, disabled: true, note: choiceState(opts, loaded, total, m, (curQ || "8bit") as Quant).note, red: choiceState(opts, loaded, total, m, (curQ || "8bit") as Quant).red };
+    const q = bestQuant(opts, loaded, total, free, m, curQ || "8bit"); const here = loaded.find((l) => l.model === m);
+    const c = q ? choiceState(opts, loaded, total, free, m, q) : { action: "none" as const, disabled: true, note: choiceState(opts, loaded, total, free, m, (curQ || "8bit") as Quant).note, red: choiceState(opts, loaded, total, free, m, (curQ || "8bit") as Quant).red };
     rows.push({ act: "model", arg: m, label: famLabel(m), kind: "radio", checked: curM === m && !!here, disabled: busy || !known || c.disabled, note: here ? `Loaded in ${QUANT_LABEL[here.quant]}${curM === m ? "" : " - click to use"}` : c.note, red: !here && c.red });
   }
   rows.push({ label: "Select Quantization" });
   const target = (curM || (loaded[0]?.model ?? "4b")) as Family;
   for (const q of QUANTS) {
-    const c = choiceState(opts, loaded, total, target, q);
+    const c = choiceState(opts, loaded, total, free, target, q);
     rows.push({ act: "quant", arg: q, label: QUANT_LABEL[q], kind: "radio", checked: c.action === "use", disabled: busy || !known || c.disabled, note: c.action === "use" ? "" : c.note, red: c.red });
   }
   rows.push({ label: "Switch CPU / GPU" });
@@ -156,7 +156,7 @@ function modelCard(s: Status, m: Family): string {
   const state = here ? `<span class="ms-state on">${here.state === "idle" ? "Loaded - unloaded to free memory" : here.state === "loading" ? "Loading..." : "Loaded"} · ${QUANT_LABEL[here.quant]} · ${here.compute.toUpperCase()}${s.active === m ? " · in use" : ""}</span>` : `<span class="ms-state">Not loaded</span>`;
   const btns = QUANTS.map((q) => {
     const o = opts.find((x) => x.model === m && x.quant === q); if (!o?.installed && here?.quant !== q) return "";
-    const c = choiceState(opts, s.loaded, s.total_gb, m, q);
+    const c = choiceState(opts, s.loaded, s.total_gb, s.free_gb, m, q);
     if (c.action === "use") return s.active === m ? "" : `<button class="ms-btn" data-ms="use" data-model="${m}">Use ${QUANT_LABEL[q]}</button>`;
     return `<button class="ms-btn" data-ms="load" data-model="${m}" data-quant="${q}"${c.disabled ? " disabled" : ""}>Load ${QUANT_LABEL[q]}</button>${c.note ? `<small class="${c.red ? "red" : ""}">${esc(c.note)}</small>` : ""}`;
   }).join("");
@@ -185,7 +185,7 @@ async function modelSelectClick(e: Event) {
 }
 $("gate-body").addEventListener("click", (e) => { if ((e.target as HTMLElement).closest("#ms-folder")) { void pickFolder(); return; } void modelSelectClick(e); });
 $("msel-pop").addEventListener("click", (e) => void modelSelectClick(e));
-$("msel").onclick = (e) => { e.stopPropagation(); setMenu(""); const pop = $("msel-pop"); pop.hidden = !pop.hidden; $("msel").setAttribute("aria-expanded", String(!pop.hidden)); };
+$("msel").onclick = (e) => { e.stopPropagation(); setMenu(""); void invoke("refresh_status").catch(() => {}); const pop = $("msel-pop"); pop.hidden = !pop.hidden; $("msel").setAttribute("aria-expanded", String(!pop.hidden)); };
 document.addEventListener("click", (e) => { if (!(e.target as HTMLElement).closest("#msel-wrap")) { $("msel-pop").hidden = true; $("msel").setAttribute("aria-expanded", "false"); } });
 function buildModelSelect(s: Status) {
   const show = bothAvailable(s.options) && s.state !== "need_model_folder" && s.state !== "need_model_selection";
@@ -208,6 +208,7 @@ for (const b of document.querySelectorAll<HTMLButtonElement>(".mb-btn")) {
   // (the pointer always arrives before the click, so a hover-switch + click used to close the menu the user was trying to open).
   b.onclick = (e) => {
     e.stopPropagation(); const name = b.dataset.menu!;
+    void invoke("refresh_status").catch(() => {});      // fresh free-RAM figures for the second-model rule
     if (name === openMenu && Date.now() - hoverOpenedAt < 800) return;
     if (name !== openMenu) buildMenus();
     setMenu(openMenu === name ? "" : name);
@@ -229,12 +230,12 @@ async function runMenu(act: string, arg: string) {
     else if (act === "save-report") { const el = lastAnswer(); if (el) openCase(el); }
     else if (act === "exit") { abort?.abort(); await invoke("exit_app"); }
     else if (act === "model" && st) {
-      const q = bestQuant(st.options, st.loaded, st.total_gb, arg as Family, st.sel_quant || "8bit"); if (!q) return;
-      const c = choiceState(st.options, st.loaded, st.total_gb, arg as Family, q);
+      const q = bestQuant(st.options, st.loaded, st.total_gb, st.free_gb, arg as Family, st.sel_quant || "8bit"); if (!q) return;
+      const c = choiceState(st.options, st.loaded, st.total_gb, st.free_gb, arg as Family, q);
       if (c.action === "use") await invoke("set_active_model", { model: arg }); else await invoke("load_model", { model: arg, quant: q });
     }
     else if (act === "quant" && st) {
-      const m = (st.active || st.sel_model || st.loaded[0]?.model || "4b") as Family; const c = choiceState(st.options, st.loaded, st.total_gb, m, arg as Quant);
+      const m = (st.active || st.sel_model || st.loaded[0]?.model || "4b") as Family; const c = choiceState(st.options, st.loaded, st.total_gb, st.free_gb, m, arg as Quant);
       if (c.action === "load") await invoke("load_model", { model: m, quant: arg });
     }
     else if (act === "unload") await invoke("unload_model", { model: arg === "all" ? null : arg });

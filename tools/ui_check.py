@@ -117,7 +117,7 @@ try:
     check("after re-link the model loads and chat unlocks", "MedGemma" in drv.find_element(By.ID, "badge").text, drv.find_element(By.ID, "badge").text)
 
     # ---- 2. menu bar (64 GB computer)
-    open_("scenario=ready&ram=64&loaded=4b8bit"); wait(lambda: "MedGemma" in drv.find_element(By.ID, "badge").text, 15, "ready badge")
+    open_("scenario=ready&ram=64&free=40&loaded=4b8bit"); wait(lambda: "MedGemma" in drv.find_element(By.ID, "badge").text, 15, "ready badge")
     check("menu bar: File / Model / Help", [b.text for b in drv.find_elements(By.CSS_SELECTOR, ".mb-btn")] == ["File", "Model", "Help"])
     check("offline/private indicator visible", "Offline" in drv.find_element(By.CSS_SELECTOR, ".pill.offline").text)
     menu("file"); t = text("#dd-file")
@@ -126,7 +126,7 @@ try:
     menu("model"); t = text("#dd-model")
     check("Model menu: Select Model (4B/27B), Select Quantization (8/16-bit), CPU/GPU, Change Model Folder",
           all(x in t for x in ("MedGemma 4B", "MedGemma 27B", "8-bit", "16-bit", "CPU", "GPU", "Change Model Folder")), t.replace("\n", " | ")[:300]); shot("02-model-menu")
-    check("64 GB with 4B loaded: 27B is disabled (both models need 76 GB) and 16-bit is disabled (unload first)", item("model", "27b").get_attribute("disabled") is not None and item("quant", "16bit").get_attribute("disabled") is not None and "76 GB" in text("#dd-model"), text("#dd-model")[:250])
+    check("4B loaded, 40 GB free: 27B is disabled (needs 48 GB free, exact message) and 16-bit is disabled (unload first)", item("model", "27b").get_attribute("disabled") is not None and item("quant", "16bit").get_attribute("disabled") is not None and "At least 48 GB free RAM is required to load MedGemma 27B in 8-bit." in text("#dd-model"), text("#dd-model")[:250])
     pick("unload", "4b")
     wait(lambda: not hidden("gate") and "Model Selection" in text("#gate-body"), 10, "Model Selection dialog after unloading the last model")
     check("after unloading the LAST model the Model Selection dialog is shown (nothing connected)", "no model connected" in text("#badge").lower() and drv.find_element(By.ID, "send").get_attribute("disabled") is not None); shot("02a-model-selection")
@@ -166,8 +166,16 @@ try:
     ms_btn("#gate-body", "load", "4b", "8bit").click(); wait(lambda: hidden("gate") and "4B" in text("#badge"), 15, "4B 8-bit")
     open_("scenario=ready&ram=64&present=4b8bit,4b16bit")
     check("only one model family present: it loads by itself and there is NO Model Selection control", hidden("gate") and "4B" in text("#badge") and not msel_visible(), text("#badge"))
-    open_("scenario=ready&ram=80&loaded=27b8bit"); msel_open()
-    check("80 GB with 27B 8-bit loaded: 4B 16-bit is refused (both need 88 GB), in red", ms_btn("#msel-pop", "load", "4b", "16bit").get_attribute("disabled") is not None and "88 GB" in text("#msel-pop") and drv.find_elements(By.CSS_SELECTOR, "#msel-pop small.red"))
+    def free_case(qs, model, quant, msg):
+        open_("scenario=ready&" + qs); msel_open(); b_ = ms_btn("#msel-pop", "load", model, quant)
+        return (b_.get_attribute("disabled") is not None and msg in text("#msel-pop") and bool(drv.find_elements(By.CSS_SELECTOR, "#msel-pop small.red"))) if msg else b_.get_attribute("disabled") is None
+    check("27B loaded, 11 GB free: 4B 8-bit refused - 'At least 12 GB free RAM is required to load MedGemma 4B in 8-bit.'", free_case("ram=128&free=11&loaded=27b8bit", "4b", "8bit", "At least 12 GB free RAM is required to load MedGemma 4B in 8-bit."))
+    check("27B loaded, 15 GB free: 4B 16-bit refused - 'At least 16 GB free RAM is required to load MedGemma 4B in 16-bit.'", free_case("ram=128&free=15&loaded=27b8bit", "4b", "16bit", "At least 16 GB free RAM is required to load MedGemma 4B in 16-bit."))
+    check("27B loaded, 15 GB free: 4B 8-bit (12 GB) can be loaded", free_case("ram=128&free=15&loaded=27b8bit", "4b", "8bit", None))
+    check("4B loaded, 47 GB free: 27B 8-bit refused - 'At least 48 GB free RAM is required to load MedGemma 27B in 8-bit.'", free_case("ram=128&free=47&loaded=4b8bit", "27b", "8bit", "At least 48 GB free RAM is required to load MedGemma 27B in 8-bit."))
+    check("4B loaded, 63 GB free: 27B 16-bit refused - 'At least 64 GB free RAM is required to load MedGemma 27B in 16-bit.'", free_case("ram=128&free=63&loaded=4b8bit", "27b", "16bit", "At least 64 GB free RAM is required to load MedGemma 27B in 16-bit."))
+    check("4B loaded, 64 GB free: 27B 16-bit can be loaded", free_case("ram=128&free=64&loaded=4b8bit", "27b", "16bit", None))
+    open_("scenario=ready&ram=128&free=0"); check("the FIRST model is never checked against free RAM (0 GB free)", drv.find_element(By.CSS_SELECTOR, '#gate-body button[data-ms="load"][data-model="27b"][data-quant="8bit"]').get_attribute("disabled") is None)
     open_("scenario=ready&ram=64&loaded=4b8bit&foreign=1")
     check("another AI model in the folder: the EXACT red warning and its file name", ONLY in text("#warn") and "llama-3-8b" in text("#warn"), text("#warn")); shot("02d-only-medgemma")
     open_("scenario=relink&pick=foreign"); drv.find_element(By.ID, "g-pick").click(); time.sleep(0.5)

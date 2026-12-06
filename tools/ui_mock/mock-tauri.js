@@ -8,6 +8,8 @@
   const CPU_OK = q.get("cpu") !== "0", GPU_OK = q.get("gpu") !== "0";
   const ANSWER_PLAIN = "A fasting glucose of 101 mg/dL is just above the usual upper limit (100 mg/dL), so it falls in the *prediabetes* range. One value is not a diagnosis: repeat the test and check HbA1c.\n\n- Recheck fasting glucose on another day\n- Ask about diet, weight and family history";
   const emit = (name, payload) => (handlers[name] || []).forEach((h) => cbs[h]?.({ event: name, id: 1, payload }));
+  const FREE = q.get("free") === null ? RAM : Number(q.get("free"));       // free RAM of the pretend computer (default: all of it)
+  const SECOND = { "4b8bit": 12, "4b16bit": 16, "27b8bit": 48, "27b16bit": 64 };
   const REQ = { "4b8bit": 12, "4b16bit": 24, "27b8bit": 64, "27b16bit": 96 };
   const ONLY = "Only medgemma 27 or 4 Billion multimodal in 8 or 16 bit loaded or connected to this app, not other model.";
   const present = new Set((q.get("present") || "4b8bit,4b16bit,27b8bit,27b16bit").split(","));
@@ -32,7 +34,7 @@
     else state = "need_model_selection";
     return { state, message, model_dir: phase && phase.dir || "D:\\models", compute, model: act ? act.file : "", quant: act ? (act.quant === "8bit" ? "Q8_0" : "F16") : "", family: act ? FL(act.model) : "", multimodal: true, ctx: 8192, note: "",
       idle_minutes, model_file: act ? act.file : "", loaded: slots.map((x) => ({ model: x.model, quant: x.quant, label: `${FL(x.model)} ${QL[x.quant]}`, quant_tag: x.quant === "8bit" ? "Q8_0" : "F16", compute: x.compute, state: x.state, multimodal: true, file: x.file })),
-      active: act ? act.model : "", sel_model: act ? act.model : "", sel_quant: act ? act.quant : "", total_gb: RAM, cpu_available: CPU_OK, gpu_available: GPU_OK, warnings: w, rejected: FOREIGN, options: options(), platform: "linux", version: "1.1.0", seq: ++seq };
+      active: act ? act.model : "", sel_model: act ? act.model : "", sel_quant: act ? act.quant : "", total_gb: RAM, free_gb: FREE, cpu_available: CPU_OK, gpu_available: GPU_OK, warnings: w, rejected: FOREIGN, options: options(), platform: "linux", version: "1.1.0", seq: ++seq };
   };
   let status = compose();
   const pub = () => { status = compose(); emit("status", status); };
@@ -44,8 +46,7 @@
     if (here) { active = m; if (here.state === "idle") { here.state = "loading"; finishLoad(m, qn); } pub(); return; }
     if (!o || !o.installed) throw `${FL(m)} ${QL[qn]} was not found in the model folder.`;
     if (!o.memory_ok) throw `${o.label} needs at least ${o.required_gb} GB of memory; this computer has ${RAM} GB.`;
-    const others = slots.filter((x) => x.model !== m);
-    if (others.length && RAM < REQ[k] + sumReq(others)) throw `Loading ${o.label} together with ${others.map((x) => `${FL(x.model)} ${QL[x.quant]}`).join(" and ")} needs at least ${REQ[k] + sumReq(others)} GB of memory (the sum of both requirements); this computer has ${RAM} GB. Unload the other model first.`;
+    if (slots.some((x) => x.model !== m && x.state !== "idle") && FREE < SECOND[k]) throw `At least ${SECOND[k]} GB free RAM is required to load ${FL(m)} in ${QL[qn]}.`;
     if ((compute === "cpu" && !CPU_OK) || (compute === "gpu" && !GPU_OK)) throw compute === "cpu" ? "CPU is not available in Current System" : "GPU is not available in Current System";
     slots.push({ model: m, quant: qn, state: "loading", compute, file: o.file }); if (makeActive || !active) active = m; loadErr = null; if (phase && phase.kind === "blocked") phase = null; pub(); finishLoad(m, qn);
   };
@@ -77,6 +78,7 @@
         case "plugin:event|listen": (handlers[args.event] ||= []).push(args.handler); return 1;
         case "plugin:event|unlisten": return null;
         case "get_status": return status;
+        case "refresh_status": pub(); return null;
         case "set_memory_mode": idle_minutes = args.minutes; pub(); return null;
         case "retry": phase = null; slots = []; active = ""; startup(); pub(); return null;
         case "wake": { const a = slots.find((x) => x.model === active); if (a && a.state === "idle") { a.state = "loading"; pub(); finishLoad(a.model, a.quant); } return null; }

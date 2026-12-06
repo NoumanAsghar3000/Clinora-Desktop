@@ -61,6 +61,8 @@ struct Status {
     sel_quant: String,
     /// installed RAM in GB (what the requirement table is compared with)
     total_gb: u64,
+    /// RAM that is free right now, in GB (what the second-model rule is compared with); refreshed with every status
+    free_gb: u64,
     cpu_available: bool,
     gpu_available: bool,
     /// red warnings (memory requirement, "CPU/GPU is not available in Current System", the MedGemma-only restriction, the last refused / failed load)
@@ -133,8 +135,13 @@ fn engine_root<R: Runtime>(app: &AppHandle<R>) -> PathBuf {
 fn detect_hw() -> hw::Hardware {
     let mut h = hw::detect();
     if let Some(g) = std::env::var("MG_TEST_MEMORY_GB").ok().and_then(|v| v.parse::<u64>().ok()) { h.total_ram = g * GIB; h.free_ram = h.total_ram; }
+    if let Some(g) = test_free_gb() { h.free_ram = g * GIB; }
     h
 }
+/// CI-only: pretend this much RAM is free (never set for users).
+fn test_free_gb() -> Option<u64> { std::env::var("MG_TEST_FREE_GB").ok().and_then(|v| v.parse::<u64>().ok()) }
+/// Free RAM right now, in whole GB.
+fn free_gb_now() -> u64 { test_free_gb().unwrap_or_else(|| hw::free_ram() / GIB) }
 fn platform() -> &'static str { if cfg!(windows) { "windows" } else { "linux" } }
 
 fn exe_dir() -> PathBuf { std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())).unwrap_or_default() }
@@ -176,6 +183,7 @@ fn compute_id(c: Compute) -> String { if c == Compute::Gpu { "gpu".into() } else
 /// Build the status the window shows from the slots + the base information. Called with the state lock held.
 fn compose(g: &mut Inner) -> Status {
     let mut s = g.base.clone();
+    s.free_gb = free_gb_now();
     s.loaded = g.slots.iter().map(|sl| LoadedInfo {
         model: fam_id(sl.family), quant: sl.precision.id().into(), label: choice_label(sl.family, sl.precision), quant_tag: sl.plan.quant.clone(), compute: compute_id(sl.compute),
         state: match sl.state { SlotState::Loading => "loading", SlotState::Ready => "ready", SlotState::Idle => "idle" }.into(), multimodal: sl.plan.multimodal,
@@ -349,7 +357,9 @@ fn bootstrap<R: Runtime>(app: AppHandle<R>, announce: bool) {
         let mut resident: Vec<(Family, Precision)> = vec![];
         for (i, (f, p)) in choices.iter().enumerate() {
             if !current() { return; }
-            match backend::check_load(&cfg, &hwd, &root, *f, *p, &resident) {
+            // a second model restored at start-up is judged on the RAM that is free AFTER the first one was loaded
+            let hw_now = if i == 0 { hwd.clone() } else { detect_hw() };
+            match backend::check_load(&cfg, &hw_now, &root, *f, *p, &resident) {
                 Ok((plan, compute)) => {
                     resident.push((*f, *p));
                     let (cancel, old) = begin_slot(&app, plan.clone(), compute, i == 0);
@@ -392,6 +402,10 @@ fn start_idle_watcher<R: Runtime>(app: AppHandle<R>) {
 
 #[tauri::command]
 fn get_status(state: State<AppState>) -> Status { state.inner.lock().unwrap().status.clone() }
+
+/// The window asks for a fresh status when a menu opens, so the free-RAM figures it shows (and uses to disable a second model) are current.
+#[tauri::command]
+fn refresh_status<R: Runtime>(app: AppHandle<R>) { publish(&app); }
 
 /// Re-read the folder / hardware after a settings change that does not touch the loaded models (processor choice).
 fn refresh_base<R: Runtime>(app: &AppHandle<R>) {
@@ -450,6 +464,7 @@ fn wake<R: Runtime>(app: AppHandle<R>) {
 fn load_model<R: Runtime>(app: AppHandle<R>, model: String, quant: String) -> Result<(), String> {
     let (Some(f), Some(p)) = (Family::parse(&model), Precision::parse(&quant)) else { return Err("Unknown model or precision.".into()); };
     let st = app.state::<AppState>();
+    // only models that really occupy memory count as "already loaded" (one unloaded to free RAM does not)
     let resident: Vec<(Family, Precision)> = {
         let g = st.inner.lock().unwrap();
         if let Some(sl) = g.slots.iter().find(|s| s.family == f) {
@@ -459,10 +474,11 @@ fn load_model<R: Runtime>(app: AppHandle<R>, model: String, quant: String) -> Re
             drop(g);
             return set_active(&app, f);                       // same model, same precision: use it (reloads it when it was unloaded to free memory)
         }
-        g.slots.iter().map(|s| (s.family, s.precision)).collect()
+        g.slots.iter().filter(|s| s.state != SlotState::Idle).map(|s| (s.family, s.precision)).collect()
     };
     let cfg = load_cfg(&app);
-    let hwd = st.machine.lock().unwrap().clone().unwrap_or_else(detect_hw);
+    // FRESH measurement: the free RAM of this very moment decides whether a second model may be loaded
+    let hwd = detect_hw(); *st.machine.lock().unwrap() = Some(hwd.clone());
     let (plan, compute) = match backend::check_load(&cfg, &hwd, &engine_root(&app), f, p, &resident) {
         Ok(x) => x,
         Err(backend::Prep::Blocked(m)) | Err(backend::Prep::NeedFolder(m)) | Err(backend::Prep::Error(m)) => return Err(m),
@@ -691,7 +707,7 @@ fn main() {
         })
         .setup(|app| { create_main_window(app)?; diag(app.handle(), &format!("app started, version {}", env!("CARGO_PKG_VERSION")));
             bootstrap(app.handle().clone(), false); start_idle_watcher(app.handle().clone()); start_update_check(app.handle().clone()); Ok(()) })
-        .invoke_handler(tauri::generate_handler![get_status, pick_model_folder, retry, wake, load_model, unload_model, set_active_model, set_compute, set_memory_mode, chat_stream, chat_cancel, save_report, exit_app, app_info, check_for_updates, open_release_page])
+        .invoke_handler(tauri::generate_handler![get_status, refresh_status, pick_model_folder, retry, wake, load_model, unload_model, set_active_model, set_compute, set_memory_mode, chat_stream, chat_cancel, save_report, exit_app, app_info, check_for_updates, open_release_page])
         .build(tauri::generate_context!())
         .expect("failed to build app");
 
@@ -821,14 +837,29 @@ HTTPServer(("127.0.0.1", port), H).serve_forever()
         std::thread::sleep(Duration::from_millis(500)); assert_eq!(engines_running(&models), 0);
         assert!(chat(&h).is_err(), "no model connected: the chat is refused");
 
-        // ---- memory: the sum of both requirements
-        std::env::set_var("MG_TEST_MEMORY_GB", "80"); bootstrap(h.clone(), true); wait(&h, "asks again", 20, |s| s.state == "need_model_selection");
-        load_model(h.clone(), "27b".into(), "8bit".into()).unwrap(); wait(&h, "27B ready (80GB)", 20, |s| s.state == "ready");
-        let e = load_model(h.clone(), "4b".into(), "16bit".into()).unwrap_err(); assert!(e.contains("88 GB") && e.contains("Unload the other model first"), "{e}");
-        let e = load_model(h.clone(), "4b".into(), "8bit".into()); assert!(e.is_ok(), "64 + 12 = 76 fits in 80 GB: {e:?}");
-        wait(&h, "both ready (80GB)", 20, |s| s.loaded.len() == 2 && s.loaded.iter().all(|l| l.state == "ready"));
+        // ---- a SECOND model needs FREE RAM (exact warnings); the first one never does
+        std::env::set_var("MG_TEST_FREE_GB", "0"); bootstrap(h.clone(), true); wait(&h, "asks again (0 GB free)", 20, |s| s.state == "need_model_selection");
+        load_model(h.clone(), "27b".into(), "8bit".into()).unwrap(); wait(&h, "first model loads with 0 GB free", 20, |s| s.state == "ready");
+        std::env::set_var("MG_TEST_FREE_GB", "11");
+        let e = load_model(h.clone(), "4b".into(), "8bit".into()).unwrap_err(); assert_eq!(e, "At least 12 GB free RAM is required to load MedGemma 4B in 8-bit.");
+        std::env::set_var("MG_TEST_FREE_GB", "15");
+        let e = load_model(h.clone(), "4b".into(), "16bit".into()).unwrap_err(); assert_eq!(e, "At least 16 GB free RAM is required to load MedGemma 4B in 16-bit.");
+        assert_eq!(status(&h).loaded.len(), 1, "a refused second model changes nothing"); assert_eq!(engines_running(&models), 1);
+        std::env::set_var("MG_TEST_FREE_GB", "12"); load_model(h.clone(), "4b".into(), "8bit".into()).unwrap();
+        wait(&h, "both ready (12 GB free)", 20, |s| s.loaded.len() == 2 && s.loaded.iter().all(|l| l.state == "ready"));
         unload_model(h.clone(), None).unwrap();
-        let e = load_model(h.clone(), "27b".into(), "16bit".into()).unwrap_err(); assert!(e.contains("needs at least 96 GB"), "{e}");
+        // 4B first, then the 27B
+        std::env::set_var("MG_TEST_FREE_GB", "0"); load_model(h.clone(), "4b".into(), "16bit".into()).unwrap(); wait(&h, "4B first", 20, |s| s.state == "ready");
+        std::env::set_var("MG_TEST_FREE_GB", "47");
+        let e = load_model(h.clone(), "27b".into(), "8bit".into()).unwrap_err(); assert_eq!(e, "At least 48 GB free RAM is required to load MedGemma 27B in 8-bit.");
+        std::env::set_var("MG_TEST_FREE_GB", "63");
+        let e = load_model(h.clone(), "27b".into(), "16bit".into()).unwrap_err(); assert_eq!(e, "At least 64 GB free RAM is required to load MedGemma 27B in 16-bit.");
+        // the status the window uses carries the current free RAM
+        let _ = status(&h); refresh_status(h.clone()); assert_eq!(status(&h).free_gb, 63);
+        // a model unloaded to free memory is not "already loaded": nothing is checked against free RAM then
+        unload_model(h.clone(), None).unwrap();
+        std::env::remove_var("MG_TEST_FREE_GB"); std::env::set_var("MG_TEST_MEMORY_GB", "80");
+        let e = load_model(h.clone(), "27b".into(), "16bit".into()).unwrap_err(); assert!(e.contains("needs at least 96 GB") && !e.contains("free RAM"), "the first model uses the installed-memory table: {e}");
         let e = load_model(h.clone(), "x".into(), "8bit".into()).unwrap_err(); assert!(e.contains("Unknown"), "{e}");
         std::env::set_var("MG_TEST_MEMORY_GB", "128");
 

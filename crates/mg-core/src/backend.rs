@@ -77,7 +77,7 @@ pub fn options(inv: Option<&Inventory>, hw: &Hardware) -> Vec<OptionInfo> {
 }
 
 /// Everything that must hold before ONE model (family + precision) may be started. Nothing here depends on free RAM: only the fixed requirement table
-/// (installed RAM; the SUM of both requirements when another model is already resident), the processor, and a FRESH scan of the folder - so the header of
+/// (installed RAM; plus FREE RAM when another model is already loaded - see `second_model_free_ram_warning`), the processor, and a FRESH scan of the folder - so the header of
 /// the file is validated again at the moment of loading (a file swapped since the last look is judged as it is now, and anything that is not MedGemma
 /// 27B / 4B is refused with `ONLY_MEDGEMMA`).
 pub fn check_load(cfg: &Config, hw: &Hardware, engine_root: &Path, fam: Family, prec: Precision, resident: &[(Family, Precision)]) -> Result<(Plan, Compute), Prep> {
@@ -91,7 +91,7 @@ pub fn check_load(cfg: &Config, hw: &Hardware, engine_root: &Path, fam: Family, 
     let compute = Compute::parse(&cfg.compute);
     if !processor_available(compute, hw, engine_root) { return Err(Prep::Blocked(processor_warning(compute).into())); }
     if let Some(w) = memory_warning(fam, prec, hw) { return Err(Prep::Blocked(w)); }
-    if let Some(w) = combined_memory_warning(resident, (fam, prec), hw) { return Err(Prep::Blocked(w)); }
+    if let Some(w) = second_model_free_ram_warning(resident, (fam, prec), hw) { return Err(Prep::Blocked(w)); }
     match find(&inv, fam, prec) {
         Some(p) => Ok((p, compute)),
         None if inv.files.iter().any(|f| f.foreign) && variants(&inv).is_empty() => Err(Prep::Blocked(ONLY_MEDGEMMA.into())),

@@ -61,15 +61,21 @@ pub fn memory_warning(f: Family, p: Precision, hw: &Hardware) -> Option<String> 
 /// Shown (exact text) whenever a file or folder holds any other AI model. The app loads and connects ONLY MedGemma 27B / 4B multimodal models.
 pub const ONLY_MEDGEMMA: &str = "Only medgemma 27 or 4 Billion multimodal in 8 or 16 bit loaded or connected to this app, not other model.";
 
-/// Loading a model while ANOTHER one is resident: both live in memory at the same time, so the installed memory must cover the requirements of both.
-pub fn combined_memory_warning(resident: &[(Family, Precision)], new: (Family, Precision), hw: &Hardware) -> Option<String> {
-    let others: Vec<_> = resident.iter().filter(|(f, _)| *f != new.0).collect();
-    if others.is_empty() { return None; }
-    let need: u64 = required_gb(new.0, new.1) + others.iter().map(|(f, p)| required_gb(*f, *p)).sum::<u64>();
-    if installed_gb(hw) >= need { return None; }
-    let names: Vec<String> = others.iter().map(|(f, p)| choice_label(*f, *p)).collect();
-    Some(format!("Loading {} together with {} needs at least {} GB of memory (the sum of both requirements); this computer has {} GB. Unload the other model first.",
-        choice_label(new.0, new.1), names.join(" and "), need, installed_gb(hw)))
+/// FREE RAM (GB) that must be available to load a SECOND model while the other one is already loaded. It depends on the model being loaded:
+/// MedGemma 4B next to a loaded 27B: 8-bit 12 GB, 16-bit 16 GB; MedGemma 27B next to a loaded 4B: 8-bit 48 GB, 16-bit 64 GB.
+pub fn second_model_free_gb(new_f: Family, new_p: Precision) -> u64 {
+    match (new_f, new_p) { (Family::G4, Precision::Bit8) => 12, (Family::G4, Precision::Bit16) => 16, (Family::G27, Precision::Bit8) => 48, (Family::G27, Precision::Bit16) => 64 }
+}
+/// The red text (exact wording) when the free RAM does not cover the second model.
+pub fn second_model_warning_text(new_f: Family, new_p: Precision) -> String {
+    format!("At least {} GB free RAM is required to load {} in {}.", second_model_free_gb(new_f, new_p), new_f.label(), new_p.label())
+}
+/// Only when ANOTHER model is already loaded (the first model is never checked against free RAM; it has the installed-memory table). `resident` must hold the
+/// models that really occupy memory now (loaded or loading), not the ones unloaded to free RAM.
+pub fn second_model_free_ram_warning(resident: &[(Family, Precision)], new: (Family, Precision), hw: &Hardware) -> Option<String> {
+    if !resident.iter().any(|(f, _)| *f != new.0) { return None; }
+    let free_gb = hw.free_ram / GIB;
+    if free_gb >= second_model_free_gb(new.0, new.1) { None } else { Some(second_model_warning_text(new.0, new.1)) }
 }
 
 pub const CPU_UNAVAILABLE: &str = "CPU is not available in Current System";
@@ -107,13 +113,25 @@ mod tests {
     #[test] fn the_only_medgemma_warning_is_verbatim() {
         assert_eq!(ONLY_MEDGEMMA, "Only medgemma 27 or 4 Billion multimodal in 8 or 16 bit loaded or connected to this app, not other model.");
     }
-    #[test] fn two_models_at_once_need_the_sum_of_both_requirements() {
-        let one = [(Family::G27, Precision::Bit8)];
-        assert!(combined_memory_warning(&[], (Family::G4, Precision::Bit8), &hw(16)).is_none(), "nothing else resident: the single-model table applies");
-        let w = combined_memory_warning(&one, (Family::G4, Precision::Bit8), &hw(64)).unwrap();
-        assert!(w.contains("76 GB") && w.contains("64 GB") && w.contains("MedGemma 27B 8-bit") && w.contains("MedGemma 4B 8-bit"), "{w}");
-        assert!(combined_memory_warning(&one, (Family::G4, Precision::Bit8), &hw(76)).is_none());
-        assert!(combined_memory_warning(&one, (Family::G27, Precision::Bit16), &hw(64)).is_none(), "the same family is a replacement, not a second model");
+    fn hw_free(total_gb: u64, free_gb: u64) -> Hardware { Hardware { total_ram: total_gb * GIB, free_ram: free_gb * GIB, ..Default::default() } }
+    #[test] fn the_second_model_needs_free_ram_with_the_exact_messages() {
+        let r27 = [(Family::G27, Precision::Bit8)]; let r4 = [(Family::G4, Precision::Bit16)];
+        for (resident, f, p, need, msg) in [
+            (&r27[..], Family::G4, Precision::Bit8, 12, "At least 12 GB free RAM is required to load MedGemma 4B in 8-bit."),
+            (&r27[..], Family::G4, Precision::Bit16, 16, "At least 16 GB free RAM is required to load MedGemma 4B in 16-bit."),
+            (&r4[..], Family::G27, Precision::Bit8, 48, "At least 48 GB free RAM is required to load MedGemma 27B in 8-bit."),
+            (&r4[..], Family::G27, Precision::Bit16, 64, "At least 64 GB free RAM is required to load MedGemma 27B in 16-bit."),
+        ] {
+            assert_eq!(second_model_free_gb(f, p), need);
+            assert_eq!(second_model_free_ram_warning(resident, (f, p), &hw_free(256, need - 1)).as_deref(), Some(msg), "one GB short");
+            assert!(second_model_free_ram_warning(resident, (f, p), &hw_free(256, need)).is_none(), "exactly enough");
+            assert!(second_model_free_ram_warning(resident, (f, p), &hw_free(256, need + 40)).is_none());
+        }
+    }
+    #[test] fn the_free_ram_rule_never_applies_to_the_first_model_or_to_a_replacement_of_the_same_model() {
+        assert!(second_model_free_ram_warning(&[], (Family::G27, Precision::Bit16), &hw_free(256, 0)).is_none(), "first model: not checked here");
+        assert!(second_model_free_ram_warning(&[(Family::G27, Precision::Bit8)], (Family::G27, Precision::Bit16), &hw_free(256, 0)).is_none(), "same family = not a second model");
+        assert!(second_model_free_ram_warning(&[(Family::G4, Precision::Bit8)], (Family::G4, Precision::Bit16), &hw_free(256, 0)).is_none());
     }
     #[test] fn the_two_processor_messages_are_verbatim() {
         assert_eq!(CPU_UNAVAILABLE, "CPU is not available in Current System"); assert_eq!(GPU_UNAVAILABLE, "GPU is not available in Current System");

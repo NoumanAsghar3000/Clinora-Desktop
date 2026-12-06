@@ -506,19 +506,24 @@ mod prepare {
         assert_eq!(GPU_UNAVAILABLE, "GPU is not available in Current System"); assert_eq!(CPU_UNAVAILABLE, "CPU is not available in Current System");
     }
     #[test]
-    fn two_models_at_once_are_allowed_only_with_the_summed_memory_and_each_has_its_own_precision() {
+    fn a_second_model_needs_free_ram_and_the_first_one_never_does() {
         let d = real_sizes("dual", &[A8, A16, AV, B8, B16, BV]); let e = engines(true, false); let c = cfg(&d, "cpu", "", "");
-        let resident = [(Family::G27, Precision::Bit8)];
-        // 27B 8-bit (64) + 4B 16-bit (24) = 88 GB
-        let r = check_load(&c, &hw(80, 0, false), &e, Family::G4, Precision::Bit16, &resident);
-        let m = blocked(r.map(|(p, c)| (p, c, String::new()))); assert!(m.contains("88 GB") && m.contains("Unload the other model first"), "{m}");
-        let (p, _) = check_load(&c, &hw(96, 0, false), &e, Family::G4, Precision::Bit16, &resident).unwrap();
-        assert_eq!((p.family, p.precision), (Family::G4, Precision::Bit16));
-        // the two models choose their precision independently
-        // 27B 16-bit (96) + 4B 8-bit (12) = 108 GB: 96 is not enough, 108 is - the two precisions are chosen independently
-        assert!(check_load(&c, &hw(96, 0, false), &e, Family::G4, Precision::Bit8, &[(Family::G27, Precision::Bit16)]).is_err());
-        let (q, _) = check_load(&c, &hw(108, 0, false), &e, Family::G4, Precision::Bit8, &[(Family::G27, Precision::Bit16)]).unwrap();
-        assert_eq!((q.family, q.precision), (Family::G4, Precision::Bit8));
+        let free = |total: u64, free_gb: u64| Hardware { total_ram: total * GIB, free_ram: free_gb * GIB, ..hw(total, 0, false) };
+        let msg = |r: Result<(Plan, Compute), Prep>| blocked(r.map(|(p, c)| (p, c, String::new())));
+        // the FIRST model: free RAM is not looked at (0 GB free is fine, the installed-memory table decides)
+        assert!(check_load(&c, &free(128, 0), &e, Family::G27, Precision::Bit8, &[]).is_ok());
+        // 27B is loaded -> 4B: 8-bit 12 GB free, 16-bit 16 GB free
+        let r27 = [(Family::G27, Precision::Bit8)];
+        assert_eq!(msg(check_load(&c, &free(128, 11), &e, Family::G4, Precision::Bit8, &r27)), "At least 12 GB free RAM is required to load MedGemma 4B in 8-bit.");
+        assert_eq!(msg(check_load(&c, &free(128, 15), &e, Family::G4, Precision::Bit16, &r27)), "At least 16 GB free RAM is required to load MedGemma 4B in 16-bit.");
+        assert!(check_load(&c, &free(128, 12), &e, Family::G4, Precision::Bit8, &r27).is_ok()); assert!(check_load(&c, &free(128, 16), &e, Family::G4, Precision::Bit16, &r27).is_ok());
+        // 4B is loaded -> 27B: 8-bit 48 GB free, 16-bit 64 GB free
+        let r4 = [(Family::G4, Precision::Bit16)];
+        assert_eq!(msg(check_load(&c, &free(128, 47), &e, Family::G27, Precision::Bit8, &r4)), "At least 48 GB free RAM is required to load MedGemma 27B in 8-bit.");
+        assert_eq!(msg(check_load(&c, &free(128, 63), &e, Family::G27, Precision::Bit16, &r4)), "At least 64 GB free RAM is required to load MedGemma 27B in 16-bit.");
+        assert!(check_load(&c, &free(128, 48), &e, Family::G27, Precision::Bit8, &r4).is_ok()); assert!(check_load(&c, &free(128, 64), &e, Family::G27, Precision::Bit16, &r4).is_ok());
+        // the installed-memory table still applies to every model
+        assert!(msg(check_load(&c, &free(60, 60), &e, Family::G27, Precision::Bit8, &r4)).contains("needs at least 64 GB"));
     }
     #[test]
     fn start_up_loads_what_was_loaded_last_time_and_asks_when_both_models_exist_and_nothing_is_remembered() {
