@@ -83,6 +83,14 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libxdo-dev
           cargo test -p medgemma-offline
 
+      # the BUILT UI in the runner's Google Chrome against the REAL Rust backend (src-tauri `real_backend_bridge`): two REAL llama-server processes (27B-style + 4B-style
+      # tiny MedGemma models with real vision projectors), the REAL free-RAM reading, the real commands, the real MedGemma-only scan - then the very same steps the
+      # Windows end-to-end runs (tools/e2e_model_steps.mjs) against a single-model folder
+      - name: Real backend in Chrome - dual real engines, free-RAM rules, unload rules, MedGemma-only, Windows e2e steps
+        env:
+          CHROME_PATH: /usr/bin/google-chrome
+        run: bash tools/run_real_backend_ui_test.sh
+
   # ---------------------------------------------------------------------------------------------
   # Real browser engine (Firefox, preinstalled on the runner) drives the BUILT UI against a mocked backend:
   # re-link dialog, File / Model / Help menus, red memory + CPU/GPU warnings, output rules (plain answer vs structured report), every image format,
