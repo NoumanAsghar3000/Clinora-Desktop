@@ -134,7 +134,10 @@ fn engine_root<R: Runtime>(app: &AppHandle<R>) -> PathBuf {
 /// Hardware, with the CI-only memory override (never set for users) so the requirement logic can be exercised on any runner.
 fn detect_hw() -> hw::Hardware {
     let mut h = hw::detect();
-    if let Some(g) = std::env::var("MG_TEST_MEMORY_GB").ok().and_then(|v| v.parse::<u64>().ok()) { h.total_ram = g * GIB; h.free_ram = h.total_ram; }
+    if let Some(g) = std::env::var("MG_TEST_MEMORY_GB").ok().and_then(|v| v.parse::<u64>().ok()) {
+        h.total_ram = g * GIB;
+        if std::env::var_os("MG_TEST_KEEP_REAL_FREE_RAM").is_none() { h.free_ram = h.total_ram; }     // CI-only: the REAL free RAM can be kept to prove the real reading
+    }
     if let Some(g) = test_free_gb() { h.free_ram = g * GIB; }
     h
 }
@@ -591,13 +594,31 @@ fn chat_stream<R: Runtime>(app: AppHandle<R>, body: String, on_event: Channel<St
     let body = guard::sanitize_chat_body(&body).map_err(|e| { diag(&app, &format!("chat request REFUSED by the request gate: {e}")); e })?;
     diag(&app, &format!("chat request {} bytes", body.len()));
     let st = app.state::<AppState>();
-    let (fam, port, tok) = {
-        let g = st.inner.lock().unwrap();
-        let slot = g.active.and_then(|f| g.slots.iter().find(|s| s.family == f));
-        match slot.and_then(|s| s.conn.as_ref().map(|c| (s.family, c.port, c.token.clone()))) {
-            // one chat at a time: a second request (e.g. a double click) must not end the first one's "busy" state, which keeps the idle unloader away
-            Some(x) => { if st.busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() { return Err("The model is still answering the previous message.".into()); } x }
-            None => return Err("The model is not loaded yet.".into()) }
+    // The engine the chat needs may have been unloaded to free memory a moment ago (the window may not have heard about it yet), or may still be loading:
+    // wake it / wait for it HERE instead of failing, so a message is never lost to that race.
+    let waited = Instant::now();
+    let (fam, port, tok) = loop {
+        enum Act { Ready(Family, u16, String), Wake(Plan, Compute), Wait, Nothing }
+        let act = {
+            let g = st.inner.lock().unwrap();
+            match g.active.and_then(|f| g.slots.iter().find(|s| s.family == f)) {
+                Some(s) if s.conn.is_some() && s.state == SlotState::Ready => { let c = s.conn.as_ref().unwrap(); Act::Ready(s.family, c.port, c.token.clone()) }
+                Some(s) if s.state == SlotState::Idle => Act::Wake(s.plan.clone(), s.compute),
+                Some(s) if s.state == SlotState::Loading => Act::Wait,
+                _ => Act::Nothing,
+            }
+        };
+        match act {
+            Act::Ready(f, port, tok) => {
+                // one chat at a time: a second request (e.g. a double click) must not end the first one's "busy" state, which keeps the idle unloader away
+                if st.busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() { return Err("The model is still answering the previous message.".into()); }
+                break (f, port, tok);
+            }
+            Act::Wake(plan, compute) => { diag(&app, "chat request: the model was unloaded to free memory, loading it again"); let (cancel, old) = begin_slot(&app, plan.clone(), compute, true); if let Some(mut c) = old { backend::kill(&mut c); } finish_slot(&app, plan, compute, cancel); }
+            Act::Wait => { if waited.elapsed() > Duration::from_secs(30 * 60) { return Err("The model is still loading. Try again in a moment.".into()); } std::thread::sleep(Duration::from_millis(200)); }
+            Act::Nothing => return Err("The model is not loaded yet.".into()),
+        }
+        if waited.elapsed() > Duration::from_secs(30 * 60) { return Err("The model could not be loaded.".into()); }
     };
     st.chat_cancel.store(false, Ordering::SeqCst);
     let r = http::post_sse(port, &tok, &body, &st.chat_cancel, |e| { let _ = on_event.send(e); });
@@ -724,6 +745,7 @@ fn main() {
 #[cfg(all(test, unix))]
 mod dual_tests {
     use super::*;
+    use tauri::Listener;
     use std::{fs, io::Write, os::unix::fs::PermissionsExt, path::Path};
 
     const FAKE: &str = r###"#!/usr/bin/env python3
@@ -891,7 +913,252 @@ HTTPServer(("127.0.0.1", port), H).serve_forever()
         wait(&h, "idle unload", 20, |s| s.state == "idle"); std::thread::sleep(Duration::from_millis(600)); assert_eq!(engines_running(&models), 0, "the RAM is given back");
         assert_eq!(status(&h).loaded.len(), 1, "the model is remembered");
         wake(h.clone()); wait(&h, "woken", 20, |s| s.state == "ready"); assert_eq!(engines_running(&models), 1);
+        // the RACE: idle again, and the chat arrives BEFORE any wake (the window had not heard yet): the native command wakes the model itself
+        wait(&h, "idle again", 20, |s| s.state == "idle"); std::thread::sleep(Duration::from_millis(600)); assert_eq!(engines_running(&models), 0);
+        assert!(chat(&h).unwrap() >= 1, "a message sent right after the unload is answered, not lost");
+        assert_eq!(status(&h).state, "ready");
         unload_model(h.clone(), None).unwrap(); std::thread::sleep(Duration::from_millis(500)); assert_eq!(engines_running(&models), 0);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    // =====================================================================================================================================================
+    // REAL engines. Needs a llama.cpp build (MG_REAL_LLAMA_DIR = the folder holding llama-server + its libraries) and python3 with gguf + numpy; otherwise it
+    // prints a note and passes (CI sets both). Starts TWO real llama-server processes together - a "27B-style" and a "4B-style" tiny MedGemma-named model, each
+    // WITH a real vision projector - and drives them through the real commands.
+    // =====================================================================================================================================================
+    const TINY_JPEG: &str = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAoHBwgHBgoICAgLCgoLDhgQDg0NDh0VFhEYIx8lJCIfIiEmKzcvJik0KSEiMEExNDk7Pj4+JS5ESUM8SDc9Pjv/2wBDAQoLCw4NDhwQEBw7KCIoOzs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozv/wAARCAAgACADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDBooooAKKKKACiiigAooooA//Z";
+    fn py(args: &[&str]) -> bool { std::process::Command::new("python3").args(args).output().map(|o| o.status.success()).unwrap_or(false) }
+    fn ports(models: &Path) -> Vec<u16> {
+        let o = std::process::Command::new("ps").args(["-eo", "args"]).output().unwrap();
+        String::from_utf8_lossy(&o.stdout).lines().filter(|l| l.contains("llama-server") && l.contains(&format!("-m {}", models.display())))
+            .filter_map(|l| l.split_whitespace().skip_while(|w| *w != "--port").nth(1).and_then(|p| p.parse().ok())).collect()
+    }
+    fn chat_image<R: Runtime>(h: &AppHandle<R>) -> Result<String, String> {
+        let got = Arc::new(Mutex::new(String::new())); let g2 = got.clone();
+        let ch: Channel<String> = Channel::new(move |b| { if let tauri::ipc::InvokeResponseBody::Json(j) = b { g2.lock().unwrap().push_str(&j); } Ok(()) });
+        let body = format!(r#"{{"messages":[{{"role":"user","content":[{{"type":"text","text":"abc"}},{{"type":"image_url","image_url":{{"url":"data:image/jpeg;base64,{}"}}}}]}}],"max_tokens":8,"stream":true}}"#, TINY_JPEG);
+        chat_stream(h.clone(), body, ch)?; let s = got.lock().unwrap().clone(); Ok(s)
+    }
+
+    #[test]
+    fn two_real_llama_servers_run_together() {
+        let Ok(real) = std::env::var("MG_REAL_LLAMA_DIR") else { println!("MG_REAL_LLAMA_DIR not set: real-engine test skipped"); return; };
+        let tools = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tools");
+        let root = std::env::temp_dir().join(format!("mg_real_dual_{}", std::process::id())); let _ = fs::remove_dir_all(&root); fs::create_dir_all(&root).unwrap();
+        let models = root.join("models");
+        // four real tiny models (8-bit = Q8_0, 16-bit = F16) + a real tiny vision projector for each family
+        let mut ok = py(&[tools.join("make_tiny_mmproj.py").to_str().unwrap(), root.join("mmproj.gguf").to_str().unwrap()]);
+        for (fam, kind, file) in [("27b", "q8_0", "medgemma-27b-it-Q8_0.gguf"), ("27b", "f16", "medgemma-27b-it-F16.gguf"), ("4b", "q8_0", "medgemma-4b-it-Q8_0.gguf"), ("4b", "f16", "medgemma-4b-it-F16.gguf")] {
+            fs::create_dir_all(models.join(fam)).unwrap();
+            ok &= py(&[tools.join("make_tiny_gemma3.py").to_str().unwrap(), models.join(fam).join(file).to_str().unwrap(), kind, &format!("medgemma-{fam}-it-tiny")]);
+        }
+        if !ok { println!("python3 with gguf + numpy is not available: real-engine test skipped"); return; }
+        for fam in ["27b", "4b"] { fs::copy(root.join("mmproj.gguf"), models.join(fam).join(format!("mmproj-medgemma-{fam}-it-F16.gguf"))).unwrap(); }
+        for (k, v) in [("HOME", "home"), ("XDG_DATA_HOME", "home/data"), ("XDG_CONFIG_HOME", "home/cfg"), ("XDG_CACHE_HOME", "home/cache")] { std::env::set_var(k, root.join(v)); }
+        let app_root = root.join("app"); fs::create_dir_all(app_root.join("backend")).unwrap(); std::os::unix::fs::symlink(&real, app_root.join("backend/cpu")).unwrap();
+        std::env::set_var("MG_TEST_ENGINE_ROOT", &app_root);
+        std::env::set_var("MG_TEST_MEMORY_GB", "128");     // the INSTALLED memory (this machine may be small); the FREE RAM below is read for real unless overridden
+        std::env::set_var("MG_TEST_KEEP_REAL_FREE_RAM", "1");
+        std::env::remove_var("MG_TEST_FREE_GB");
+        let app = app(); let h = app.handle().clone(); write_cfg(&h, &models, "");
+        let real_free = hw::free_ram() / GIB; println!("REAL free RAM on this machine: {real_free} GB");
+
+        bootstrap(h.clone(), true); wait(&h, "need_model_selection", 30, |s| s.state == "need_model_selection");
+        assert_eq!(ports(&models).len(), 0);
+        // ---- 1. the first model: a REAL engine in multimodal mode; free RAM is not consulted
+        load_model(h.clone(), "27b".into(), "8bit".into()).unwrap();
+        let s = wait(&h, "27B real engine ready", 60, |s| s.state == "ready");
+        assert!(s.loaded[0].multimodal && s.loaded[0].quant == "8bit" && s.loaded[0].quant_tag == "Q8_0");
+        assert_eq!(ports(&models).len(), 1);
+        assert!(chat_image(&h).unwrap().contains("choices"), "a real image request is answered by the real 27B-style engine");
+        // ---- 2. the REAL free-RAM reading decides the second model (no override): refused with the exact text when this machine really has less free RAM
+        let expect = |need: u64, msg: &str, r: Result<(), String>| match (real_free >= need, r) {
+            (true, Ok(())) => {}, (false, Err(e)) => assert_eq!(e, msg),
+            (a, b) => panic!("free {real_free} GB, need {need}: allowed={a}, result={b:?}") };
+        let r = load_model(h.clone(), "4b".into(), "8bit".into()); let ok8 = r.is_ok();
+        expect(12, "At least 12 GB free RAM is required to load MedGemma 4B in 8-bit.", r);
+        if ok8 { wait(&h, "4B loaded (real free RAM was enough)", 60, |s| s.loaded.len() == 2 && s.loaded.iter().all(|l| l.state == "ready")); unload_model(h.clone(), Some("4b".into())).unwrap(); }
+        assert_eq!(status(&h).loaded.len(), 1); std::thread::sleep(Duration::from_millis(800)); assert_eq!(ports(&models).len(), 1, "a refused / unloaded second model leaves exactly the first real engine");
+        let r = load_model(h.clone(), "4b".into(), "16bit".into()); let ok16 = r.is_ok();
+        expect(16, "At least 16 GB free RAM is required to load MedGemma 4B in 16-bit.", r);
+        if ok16 { wait(&h, "4B 16-bit loaded", 60, |s| s.loaded.len() == 2 && s.loaded.iter().all(|l| l.state == "ready")); unload_model(h.clone(), Some("4b".into())).unwrap(); }
+        // ---- 3. with enough free RAM the second REAL engine starts, next to the first: two processes, two ports, own precisions
+        std::env::set_var("MG_TEST_FREE_GB", "16");
+        let e = load_model(h.clone(), "4b".into(), "8bit".into()); assert!(e.is_ok(), "{e:?}");
+        let s = wait(&h, "both real engines ready", 60, |s| s.loaded.len() == 2 && s.loaded.iter().all(|l| l.state == "ready"));
+        assert_eq!(s.active, "4b"); let p = ports(&models); assert_eq!(p.len(), 2, "TWO real llama-server processes"); assert_ne!(p[0], p[1]);
+        assert!(s.loaded.iter().all(|l| l.multimodal));
+        // each engine answers its own chat (and its own image): ask, switch, ask
+        assert!(chat_image(&h).unwrap().contains("choices"));
+        set_active_model(h.clone(), "27b".into()).unwrap(); assert!(chat_image(&h).unwrap().contains("choices"));
+        // the unload-first rule holds with real engines too
+        assert!(load_model(h.clone(), "4b".into(), "16bit".into()).unwrap_err().contains("Unload it first, then load 16-bit."));
+        assert!(load_model(h.clone(), "27b".into(), "16bit".into()).unwrap_err().contains("Unload it first, then load 16-bit."));
+        // unload one: exactly one real process remains and it still answers
+        unload_model(h.clone(), Some("27b".into())).unwrap(); std::thread::sleep(Duration::from_millis(800));
+        assert_eq!(ports(&models).len(), 1); assert_eq!(status(&h).active, "4b"); assert!(chat_image(&h).unwrap().contains("choices"));
+        // the OTHER direction: 4B (8-bit) is loaded, so the 27B needs 48 / 64 GB free
+        std::env::set_var("MG_TEST_FREE_GB", "47"); assert_eq!(load_model(h.clone(), "27b".into(), "8bit".into()).unwrap_err(), "At least 48 GB free RAM is required to load MedGemma 27B in 8-bit.");
+        std::env::set_var("MG_TEST_FREE_GB", "63"); assert_eq!(load_model(h.clone(), "27b".into(), "16bit".into()).unwrap_err(), "At least 64 GB free RAM is required to load MedGemma 27B in 16-bit.");
+        assert_eq!(ports(&models).len(), 1, "the refused 27B started nothing");
+        std::env::set_var("MG_TEST_FREE_GB", "64"); load_model(h.clone(), "27b".into(), "16bit".into()).unwrap();
+        let s = wait(&h, "27B 16-bit next to 4B 8-bit", 60, |s| s.loaded.len() == 2 && s.loaded.iter().all(|l| l.state == "ready"));
+        assert_eq!((s.loaded.iter().find(|l| l.model == "27b").unwrap().quant_tag.as_str(), s.loaded.iter().find(|l| l.model == "4b").unwrap().quant_tag.as_str()), ("F16", "Q8_0"));
+        assert_eq!(ports(&models).len(), 2);
+        // restart: both REAL engines come back with their own precisions (the second one is judged on the RAM free after the first - overridden here)
+        bootstrap(h.clone(), true); wait(&h, "restored", 90, |s| s.state == "ready" && s.loaded.len() == 2 && s.loaded.iter().all(|l| l.state == "ready"));
+        assert_eq!(ports(&models).len(), 2);
+        // the idle unloader stops BOTH real engines and the wake brings back the active one
+        let mut c = load_cfg(&h); c.idle_minutes = 0; c.save(&user_cfg(&h)).unwrap(); { let st = h.state::<AppState>(); st.inner.lock().unwrap().base.idle_minutes = 0; }
+        start_idle_watcher(h.clone()); wait(&h, "idle", 30, |s| s.state == "idle"); std::thread::sleep(Duration::from_millis(1500)); assert_eq!(ports(&models).len(), 0, "all RAM given back");
+        wake(h.clone()); wait(&h, "woken", 60, |s| s.state == "ready"); assert_eq!(ports(&models).len(), 1);
+        // the race with REAL engines: idle, then a chat request arrives before any wake - the command loads the engine again and answers
+        wait(&h, "idle again", 30, |s| s.state == "idle"); std::thread::sleep(Duration::from_millis(1500)); assert_eq!(ports(&models).len(), 0);
+        assert!(chat_image(&h).unwrap().contains("choices"), "answered by an engine that was started by the chat request itself"); assert_eq!(ports(&models).len(), 1);
+        // ---- unload everything: no process is left
+        unload_model(h.clone(), None).unwrap(); std::thread::sleep(Duration::from_millis(1000));
+        assert_eq!(ports(&models).len(), 0); assert_eq!(status(&h).state, "need_model_selection");
+        assert!(chat_image(&h).is_err());
+        std::env::remove_var("MG_TEST_FREE_GB"); std::env::remove_var("MG_TEST_KEEP_REAL_FREE_RAM");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // =====================================================================================================================================================
+    // BRIDGE (ignored; started by tools/real_backend_ui_test.mjs): serves the BUILT UI over HTTP and forwards every `invoke` of the page to the REAL commands of
+    // this crate (real engines, real hardware reads, real folder scans). The browser (Chrome) therefore tests the real UI against the real backend.
+    // =====================================================================================================================================================
+    fn json_str(v: &serde_json::Value, k: &str) -> String { v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string() }
+    fn http_reply(s: &mut std::net::TcpStream, code: u16, ctype: &str, body: &[u8], extra: &str) {
+        let _ = write!(s, "HTTP/1.1 {code} X\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n{extra}\r\n", body.len()); let _ = s.write_all(body);
+    }
+    fn invoke_real<R: Runtime>(h: &AppHandle<R>, cmd: &str, a: &serde_json::Value) -> Result<serde_json::Value, String> {
+        use serde_json::json;
+        let st = h.state::<AppState>();
+        let ok = |r: Result<(), String>| r.map(|_| serde_json::Value::Null);
+        match cmd {
+            "get_status" => Ok(serde_json::to_value(get_status(h.state::<AppState>())).unwrap()),
+            "refresh_status" => { refresh_status(h.clone()); Ok(json!(null)) }
+            "load_model" => ok(load_model(h.clone(), json_str(a, "model"), json_str(a, "quant"))),
+            "unload_model" => { let m = a.get("model").and_then(|x| x.as_str()).map(str::to_string); ok(unload_model(h.clone(), m)) }
+            "set_active_model" => ok(set_active_model(h.clone(), json_str(a, "model"))),
+            "set_compute" => ok(set_compute(h.clone(), json_str(a, "compute"))),
+            "set_memory_mode" => ok(set_memory_mode(h.clone(), a.get("minutes").and_then(|x| x.as_u64()).unwrap_or(5) as u32)),
+            "pick_model_folder" => pick_model_folder(h.clone()).map(|b| json!(b)),
+            "retry" => { retry(h.clone()); Ok(json!(null)) }
+            "wake" => { wake(h.clone()); Ok(json!(null)) }
+            "chat_cancel" => { chat_cancel(h.state::<AppState>()); Ok(json!(null)) }
+            "app_info" => Ok(serde_json::to_value(app_info(h.clone())).unwrap()),
+            "check_for_updates" => Err("Could not reach GitHub (no internet connection?).".into()),   // never touch the network from a test
+            "open_release_page" => Err("not available in the test bridge".into()),
+            "exit_app" => Ok(json!(null)),
+            "save_report" => save_report(h.clone(), json_str(a, "filename"), json_str(a, "dataB64")).map(|p| json!(p)),
+            "chat_stream" => {
+                let events = Arc::new(Mutex::new(vec![])); let e2 = events.clone();
+                let ch: Channel<String> = Channel::new(move |b| { if let tauri::ipc::InvokeResponseBody::Json(j) = b { if let Ok(s) = serde_json::from_str::<String>(&j) { e2.lock().unwrap().push(s); } } Ok(()) });
+                let r = chat_stream(h.clone(), json_str(a, "body"), ch); let _ = &st;
+                match r { Ok(()) => Ok(json!({ "events": *events.lock().unwrap() })), Err(e) => Err(e) }
+            }
+            other => Err(format!("unknown command {other}")),
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn real_backend_bridge() {
+        let Ok(real) = std::env::var("MG_REAL_LLAMA_DIR") else { panic!("MG_REAL_LLAMA_DIR is required"); };
+        let tools = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tools");
+        let root = PathBuf::from(std::env::var("MG_BRIDGE_ROOT").unwrap_or_else(|_| std::env::temp_dir().join("mg_bridge").display().to_string()));
+        let _ = fs::remove_dir_all(&root); fs::create_dir_all(&root).unwrap();
+        let models = root.join("models");
+        let mut ok = py(&[tools.join("make_tiny_mmproj.py").to_str().unwrap(), root.join("mmproj.gguf").to_str().unwrap()]);
+        for (fam, kind, file) in [("27b", "q8_0", "medgemma-27b-it-Q8_0.gguf"), ("27b", "f16", "medgemma-27b-it-F16.gguf"), ("4b", "q8_0", "medgemma-4b-it-Q8_0.gguf"), ("4b", "f16", "medgemma-4b-it-F16.gguf")] {
+            fs::create_dir_all(models.join(fam)).unwrap();
+            ok &= py(&[tools.join("make_tiny_gemma3.py").to_str().unwrap(), models.join(fam).join(file).to_str().unwrap(), kind, &format!("medgemma-{fam}-it-tiny")]);
+        }
+        assert!(ok, "python3 with gguf + numpy is required");
+        for fam in ["27b", "4b"] { fs::copy(root.join("mmproj.gguf"), models.join(fam).join(format!("mmproj-medgemma-{fam}-it-F16.gguf"))).unwrap(); }
+        // MG_BRIDGE_ONLY=4b|27b: a folder with a SINGLE model family (what the Windows e2e has): it must load by itself and show no Model Selection control
+        if let Ok(only) = std::env::var("MG_BRIDGE_ONLY") { let drop = if only == "4b" { "27b" } else { "4b" }; let _ = fs::remove_dir_all(models.join(drop)); }
+        // a folder that holds another AI model and one with a MedGemma next to it (for the restriction tests of the page)
+        let other = root.join("other_models"); fs::create_dir_all(&other).unwrap(); fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/mg-core/tests/data/foreign-llama.gguf"), other.join("llama-3-8b-Q8_0.gguf")).unwrap();
+        for (k, v) in [("HOME", "home"), ("XDG_DATA_HOME", "home/data"), ("XDG_CONFIG_HOME", "home/cfg"), ("XDG_CACHE_HOME", "home/cache")] { std::env::set_var(k, root.join(v)); }
+        let app_root = root.join("app"); fs::create_dir_all(app_root.join("backend")).unwrap(); std::os::unix::fs::symlink(&real, app_root.join("backend/cpu")).unwrap();
+        std::env::set_var("MG_TEST_ENGINE_ROOT", &app_root);
+        std::env::set_var("MG_TEST_MEMORY_GB", std::env::var("MG_BRIDGE_INSTALLED_GB").unwrap_or_else(|_| "128".into()));
+        std::env::set_var("MG_TEST_KEEP_REAL_FREE_RAM", "1");                                  // the page sees the REAL free RAM of this machine
+        std::env::set_var("MG_TEST_SAVE_PATH", root.join("saved-report.pdf"));
+        let app = app(); let h = app.handle().clone(); write_cfg(&h, &models, "");
+        let queue: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![])); let q2 = queue.clone();
+        h.listen("status", move |e| { q2.lock().unwrap().push(e.payload().to_string()); });
+        bootstrap(h.clone(), true);
+        start_idle_watcher(h.clone());             // the real memory modes (idle unload) work in the bridge too
+
+        let dist = PathBuf::from(std::env::var("MG_DIST").unwrap_or_else(|_| Path::new(env!("CARGO_MANIFEST_DIR")).join("../dist").display().to_string()));
+        let shim = fs::read_to_string(tools.join("ui_mock/real-bridge.js")).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); let port = listener.local_addr().unwrap().port();
+        fs::write(root.join("bridge.port"), port.to_string()).unwrap(); println!("BRIDGE listening on http://127.0.0.1:{port}/");
+        let models_s = models.display().to_string(); let other_s = other.display().to_string(); let root_s = root.display().to_string();
+        for conn in listener.incoming() {
+            let Ok(mut s) = conn else { continue };
+            let h2 = h.clone(); let queue = queue.clone(); let dist = dist.clone(); let shim = shim.clone(); let (models_s, other_s, root_s) = (models_s.clone(), other_s.clone(), root_s.clone());
+            std::thread::spawn(move || {
+                use std::io::Read;
+                let mut buf = vec![]; let mut tmp = [0u8; 8192];
+                let (head_end, clen) = loop {
+                    let n = match s.read(&mut tmp) { Ok(0) | Err(_) => return, Ok(n) => n }; buf.extend_from_slice(&tmp[..n]);
+                    if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..i]).to_ascii_lowercase();
+                        let cl = head.lines().find_map(|l| l.strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok())).unwrap_or(0);
+                        break (i + 4, cl);
+                    }
+                    if buf.len() > 4 << 20 { return; }
+                };
+                while buf.len() < head_end + clen { let n = match s.read(&mut tmp) { Ok(0) | Err(_) => return, Ok(n) => n }; buf.extend_from_slice(&tmp[..n]); }
+                let head = String::from_utf8_lossy(&buf[..head_end]).to_string(); let body = &buf[head_end..head_end + clen];
+                let mut parts = head.lines().next().unwrap_or("").split_whitespace(); let method = parts.next().unwrap_or(""); let target = parts.next().unwrap_or("/");
+                let (path, query) = target.split_once('?').unwrap_or((target, ""));
+                let csp = "Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; worker-src 'self' blob:; connect-src 'self'; object-src 'none'\r\n";
+                if method == "POST" && path.starts_with("/invoke/") {
+                    let cmd = &path["/invoke/".len()..]; let args: serde_json::Value = serde_json::from_slice(body).unwrap_or(serde_json::Value::Null);
+                    let out = match invoke_real(&h2, cmd, &args) { Ok(v) => serde_json::json!({ "ok": v }), Err(e) => serde_json::json!({ "err": e }) };
+                    return http_reply(&mut s, 200, "application/json", out.to_string().as_bytes(), "");
+                }
+                if path == "/events" {
+                    let since: usize = query.split('&').find_map(|p| p.strip_prefix("since=").and_then(|v| v.parse().ok())).unwrap_or(0);
+                    let q = queue.lock().unwrap(); let items: Vec<&String> = q.iter().skip(since).collect();
+                    return http_reply(&mut s, 200, "application/json", serde_json::json!({ "next": q.len(), "events": items }).to_string().as_bytes(), "");
+                }
+                if path == "/test/env" {          // test-only knobs the page's test can turn: free-RAM override, installed memory, the model folder
+                    for kv in query.split('&') { if let Some((k, v)) = kv.split_once('=') {
+                        let v = v.replace("%2F", "/");
+                        match k { "free" => if v.is_empty() { std::env::remove_var("MG_TEST_FREE_GB") } else { std::env::set_var("MG_TEST_FREE_GB", &v) },
+                                  "installed" => std::env::set_var("MG_TEST_MEMORY_GB", &v),
+                                  "pick" => { let dir = match v.as_str() { "models" => models_s.clone(), "other" => other_s.clone(), x => x.to_string() }; std::env::set_var("MG_TEST_PICK_FOLDER", dir); }
+                                  "folder" => { let dir = match v.as_str() { "models" => models_s.clone(), "other" => other_s.clone(), x => x.to_string() }; write_cfg(&h2, Path::new(&dir), ""); }
+                                  _ => {} } } }
+                    return http_reply(&mut s, 200, "application/json", b"{\"ok\":true}", "");
+                }
+                if path == "/test/info" {
+                    let o = std::process::Command::new("ps").args(["-eo", "args"]).output().unwrap(); let ps = String::from_utf8_lossy(&o.stdout);
+                    let n = ps.lines().filter(|l| l.contains("llama-server") && l.contains(&format!("-m {models_s}"))).count();
+                    let saved = std::fs::metadata(std::path::Path::new(&root_s).join("saved-report.pdf")).map(|m| m.len()).unwrap_or(0);
+                    return http_reply(&mut s, 200, "application/json", serde_json::json!({ "engines": n, "real_free_gb": hw::free_ram() / GIB, "saved_report_bytes": saved }).to_string().as_bytes(), "");
+                }
+                // static UI
+                let rel = if path == "/" { "index.html" } else { path.trim_start_matches('/') };
+                if path == "/real-bridge.js" { return http_reply(&mut s, 200, "text/javascript", shim.as_bytes(), csp); }
+                if rel.contains("..") { return http_reply(&mut s, 400, "text/plain", b"bad path", ""); }
+                let f = dist.join(rel);
+                match fs::read(&f) {
+                    Ok(mut data) => {
+                        let ext = f.extension().and_then(|e| e.to_str()).unwrap_or("");
+                        let ct = match ext { "html" => "text/html", "js" | "mjs" => "text/javascript", "css" => "text/css", "wasm" => "application/wasm", "svg" => "image/svg+xml", "png" => "image/png", _ => "application/octet-stream" };
+                        if rel == "index.html" { data = String::from_utf8_lossy(&data).replacen("<head>", "<head><script src=\"/real-bridge.js\"></script>", 1).into_bytes(); }
+                        http_reply(&mut s, 200, ct, &data, csp)
+                    }
+                    Err(_) => http_reply(&mut s, 404, "text/plain", b"not found", ""),
+                }
+            });
+        }
     }
 }

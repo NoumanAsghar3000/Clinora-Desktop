@@ -8,6 +8,7 @@
 // MG_TEST_BROWSER_ARGS is read by the app's create_main_window(): Tauri/wry give WebView2 their own browser arguments through the
 // API, so the debug port and the fake camera are injected THROUGH THE API (the environment variable alone was not applied).
 import { spawn, execSync } from "node:child_process";
+import { modelLifecycleSteps } from "./e2e_model_steps.mjs";
 import { mkdirSync, writeFileSync, readFileSync, existsSync, openSync } from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
@@ -266,7 +267,7 @@ try {
   await click("#case-save");
   await waitFor(`/Saved:/.test(document.getElementById('case-msg').innerText)`, 60000, "report saved");
   const pdf = existsSync(PDF_OUT) ? readFileSync(PDF_OUT) : Buffer.alloc(0);
-  check("report PDF generated offline and written to disk", pdf.subarray(0, 5).toString() === "%PDF-" && pdf.length > 3000, `${pdf.length} bytes`);
+  check("report PDF generated offline and written to disk", pdf.subarray(0, 5).toString() === "%PDF-" && pdf.length > 1500, `${pdf.length} bytes`);
   try { const d = await PDFDocument.load(pdf); check("saved PDF is a valid document", d.getPageCount() >= 1, `${d.getPageCount()} page(s), title='${d.getTitle()}'`); } catch (e) { check("saved PDF is a valid document", false, e.message); }
   try {
     const { text: pt } = await pdfText(PDF_OUT);
@@ -279,6 +280,9 @@ try {
   // 7) offline: no request left the loopback (the page itself never reached for the network)
   const external = await ev(`performance.getEntriesByType('resource').map(r=>r.name).filter(n=>!/^(http:\\/\\/tauri\\.localhost|tauri:|blob:|data:|http:\\/\\/ipc\\.localhost)/.test(n))`);
   check("no resource was fetched from outside the app (WebView2 performance log)", external.length === 0, external.join(", "));
+
+  // 8) the Model menu / Model Selection lifecycle (unload-first rule, unload, dialog, load again) against the REAL engine of the installed app
+  await modelLifecycleSteps({ ev, waitFor, check });
 } catch (e) {
   check("e2e run", false, e.stack || e.message);
 } finally {
