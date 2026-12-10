@@ -18,17 +18,36 @@ pub struct Hardware {
 
 pub const MIN_VRAM: u64 = 2 * GIB;
 
-/// RAM that is free RIGHT NOW (bytes): Windows GlobalMemoryStatusEx ullAvailPhys, Linux /proc/meminfo MemAvailable. Cheap; used to judge loading a second model.
+/// RAM that is free RIGHT NOW (bytes): Windows GlobalMemoryStatusEx ullAvailPhys (fallback GetPerformanceInfo), Linux /proc/meminfo MemAvailable. Cheap; used to judge loading a second model.
+/// 0 only when the system cannot be read at all (the second-model rule then refuses, i.e. it fails CLOSED).
 #[cfg(windows)]
-pub fn free_ram() -> u64 {
-    use windows::Win32::System::SystemInformation::*;
-    unsafe {
-        let mut ms = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
-        if GlobalMemoryStatusEx(&mut ms).is_ok() { ms.ullAvailPhys } else { 0 }
-    }
-}
+pub fn free_ram() -> u64 { windows_memory().map(|(avail, _)| avail).unwrap_or(0) }
 #[cfg(not(windows))]
 pub fn free_ram() -> u64 { std::fs::read_to_string("/proc/meminfo").map(|s| parse_meminfo(&s).1).unwrap_or(0) }
+
+/// Windows: (available physical bytes, total physical bytes). GlobalMemoryStatusEx is tried twice (a transient failure must not read as "0 GB free"
+/// and refuse a second model for no reason); if it still fails, GetPerformanceInfo (pages x page size) answers instead. A reading that is
+/// impossible (nothing available, or more available than installed) is rejected as well.
+#[cfg(windows)]
+fn windows_memory() -> Option<(u64, u64)> {
+    use windows::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
+    use windows::Win32::System::SystemInformation::*;
+    unsafe {
+        for _ in 0..2 {
+            let mut ms = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+            if GlobalMemoryStatusEx(&mut ms).is_ok() && plausible(ms.ullAvailPhys, ms.ullTotalPhys) { return Some((ms.ullAvailPhys, ms.ullTotalPhys)); }
+        }
+        let mut pi = PERFORMANCE_INFORMATION { cb: std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32, ..Default::default() };
+        if GetPerformanceInfo(&mut pi, pi.cb).is_ok() {
+            let page = pi.PageSize as u64;
+            let (avail, total) = ((pi.PhysicalAvailable as u64).saturating_mul(page), (pi.PhysicalTotal as u64).saturating_mul(page));
+            if plausible(avail, total) { return Some((avail, total)); }
+        }
+    }
+    None
+}
+/// A memory reading that can be true: something is available, and not more than is installed.
+pub fn plausible(avail: u64, total: u64) -> bool { avail > 0 && total > 0 && avail <= total }
 
 #[cfg(windows)]
 pub fn detect() -> Hardware {
@@ -41,14 +60,7 @@ pub fn detect() -> Hardware {
     let mut hw = Hardware::default();
 
     unsafe {
-        let mut ms = MEMORYSTATUSEX {
-            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
-            ..Default::default()
-        };
-        if GlobalMemoryStatusEx(&mut ms).is_ok() {
-            hw.free_ram = ms.ullAvailPhys;
-            hw.total_ram = ms.ullTotalPhys;
-        }
+        if let Some((avail, total)) = windows_memory() { hw.free_ram = avail; hw.total_ram = total; }
         // Installed RAM (includes memory reserved by firmware, so a "4 GB" stick
         // is not reported as 3.7 GiB). Falls back to ullTotalPhys on failure.
         let mut kb: u64 = 0;
@@ -101,15 +113,17 @@ pub fn detect() -> Hardware {
     hw
 }
 
-/// (MemTotal, MemAvailable) in bytes.
+/// (MemTotal, MemAvailable) in bytes. Kernels older than 3.14 have no MemAvailable: MemFree + Buffers + Cached is the same idea (what can be reclaimed).
 pub fn parse_meminfo(s: &str) -> (u64, u64) {
-    let (mut t, mut a) = (0, 0);
+    let (mut t, mut a, mut free, mut reclaim, mut has_a) = (0u64, 0u64, 0u64, 0u64, false);
     for l in s.lines() {
         let kb = |l: &str| l.split_whitespace().nth(1).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0).saturating_mul(1024);
         if l.starts_with("MemTotal:") { t = kb(l); }
-        if l.starts_with("MemAvailable:") { a = kb(l); }
+        else if l.starts_with("MemAvailable:") { a = kb(l); has_a = true; }
+        else if l.starts_with("MemFree:") { free = kb(l); }
+        else if l.starts_with("Buffers:") || l.starts_with("Cached:") { reclaim = reclaim.saturating_add(kb(l)); }
     }
-    (t, a)
+    (t, if has_a { a } else { free.saturating_add(reclaim).min(t) })
 }
 pub fn installed_from_memtotal(total: u64) -> u64 {
     // Typical module combinations. A machine reports 90-99 % of its installed size as MemTotal: pick the largest size that
@@ -162,6 +176,15 @@ mod tests {
         assert_eq!(installed_from_memtotal(0), 0);
         assert_eq!(installed_from_memtotal(46 * GIB) / GIB, 48); assert_eq!(installed_from_memtotal(94 * GIB) / GIB, 96); assert_eq!(installed_from_memtotal(31 * GIB) / GIB, 32);
         assert_eq!(installed_from_memtotal(55 * GIB) / GIB, 55, "no standard size within 10 %: unchanged (>= 90 % of 64 is 57.6)");
+    }
+    #[test] fn old_kernels_without_memavailable_use_free_plus_reclaimable() {
+        let (t, a) = parse_meminfo("MemTotal: 8000000 kB\nMemFree: 1000000 kB\nBuffers: 500000 kB\nCached: 2500000 kB\n");
+        assert_eq!((t, a), (8_000_000 * 1024, 4_000_000 * 1024));
+        let (_, a) = parse_meminfo("MemTotal: 100 kB\nMemFree: 90 kB\nCached: 90 kB\n"); assert_eq!(a, 100 * 1024, "never more than installed");
+        let (_, a) = parse_meminfo("MemTotal: 8000000 kB\nMemAvailable: 0 kB\nMemFree: 5 kB\n"); assert_eq!(a, 0, "an explicit MemAvailable always wins");
+    }
+    #[test] fn impossible_memory_readings_are_rejected() {
+        assert!(plausible(1, 2) && plausible(2, 2)); assert!(!plausible(0, 2) && !plausible(3, 2) && !plausible(1, 0));
     }
     #[test] fn nvidia_smi_output_is_parsed() {
         let (n, v) = parse_nvidia_smi("NVIDIA GeForce RTX 3060, 12288\nNVIDIA GeForce GT 1030, 2048\n").unwrap();

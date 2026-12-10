@@ -162,7 +162,7 @@ fn token() -> Result<String, String> {
     getrandom::getrandom(&mut b).map_err(|e| e.to_string())?;
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
-/// Plain-text diagnostics next to the engine's own log (backend.log): every status change, and the size and outcome of every chat request.
+/// Plain-text diagnostics next to the engines' own logs (backend-4b.log / backend-27b.log): every status change, and the size and outcome of every chat request.
 /// Only states, sizes and error messages go in (never the prompt, attachments or answers), so it holds no patient data. Capped at 2 MB.
 fn diag<R: Runtime>(app: &AppHandle<R>, msg: &str) {
     use std::io::Write;
@@ -598,22 +598,25 @@ fn chat_stream<R: Runtime>(app: AppHandle<R>, body: String, on_event: Channel<St
     // wake it / wait for it HERE instead of failing, so a message is never lost to that race.
     let waited = Instant::now();
     let (fam, port, tok) = loop {
-        enum Act { Ready(Family, u16, String), Wake(Plan, Compute), Wait, Nothing }
+        enum Act { Ready(Family, u16, String), Busy, Wake(Plan, Compute), Wait, Nothing }
         let act = {
             let g = st.inner.lock().unwrap();
             match g.active.and_then(|f| g.slots.iter().find(|s| s.family == f)) {
-                Some(s) if s.conn.is_some() && s.state == SlotState::Ready => { let c = s.conn.as_ref().unwrap(); Act::Ready(s.family, c.port, c.token.clone()) }
+                // `busy` is taken while the state lock is STILL held: the idle unloader looks at `busy` under this same lock, so it can no longer
+                // stop the engine in the moment between "the slot is ready" and "a chat is running" (the message would have failed with a dead port).
+                // One chat at a time: a second request (e.g. a double click) must not end the first one's "busy" state either.
+                Some(s) if s.conn.is_some() && s.state == SlotState::Ready => {
+                    if st.busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() { Act::Busy }
+                    else { let c = s.conn.as_ref().unwrap(); Act::Ready(s.family, c.port, c.token.clone()) }
+                }
                 Some(s) if s.state == SlotState::Idle => Act::Wake(s.plan.clone(), s.compute),
                 Some(s) if s.state == SlotState::Loading => Act::Wait,
                 _ => Act::Nothing,
             }
         };
         match act {
-            Act::Ready(f, port, tok) => {
-                // one chat at a time: a second request (e.g. a double click) must not end the first one's "busy" state, which keeps the idle unloader away
-                if st.busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() { return Err("The model is still answering the previous message.".into()); }
-                break (f, port, tok);
-            }
+            Act::Ready(f, port, tok) => break (f, port, tok),
+            Act::Busy => return Err("The model is still answering the previous message.".into()),
             Act::Wake(plan, compute) => { diag(&app, "chat request: the model was unloaded to free memory, loading it again"); let (cancel, old) = begin_slot(&app, plan.clone(), compute, true); if let Some(mut c) = old { backend::kill(&mut c); } finish_slot(&app, plan, compute, cancel); }
             Act::Wait => { if waited.elapsed() > Duration::from_secs(30 * 60) { return Err("The model is still loading. Try again in a moment.".into()); } std::thread::sleep(Duration::from_millis(200)); }
             Act::Nothing => return Err("The model is not loaded yet.".into()),
@@ -622,8 +625,9 @@ fn chat_stream<R: Runtime>(app: AppHandle<R>, body: String, on_event: Channel<St
     };
     st.chat_cancel.store(false, Ordering::SeqCst);
     let r = http::post_sse(port, &tok, &body, &st.chat_cancel, |e| { let _ = on_event.send(e); });
-    st.busy.store(false, Ordering::SeqCst);
+    // the idle clock restarts BEFORE `busy` is released: the other order let the unloader see "not busy, idle for ages" right after a long answer
     touch(&app);
+    st.busy.store(false, Ordering::SeqCst);
     match &r { Ok(()) => diag(&app, "chat request finished"), Err(e) => diag(&app, &format!("chat request FAILED: {e}")) }
     if r.is_err() {
         // The engine can no longer serve the chat: it crashed (e.g. out of memory), or the drive that holds the model was unplugged / the folder was

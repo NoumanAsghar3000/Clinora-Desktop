@@ -112,7 +112,8 @@ async function failureDump(label) {
   console.log(`--- UI STATE (${label}) ---`);
   try { console.log(await ev(`(${pageState.toString()})()`)); } catch (e) { console.log("(page not reachable: " + e.message + ")"); }
   const logDir = path.join(process.env.LOCALAPPDATA || "", "com.nouman.medgemma.offline", "logs");
-  for (const [name, f] of [["app diagnostics.log", "diagnostics.log"], ["engine backend.log", "backend.log"]]) {
+  // the engines write one log per model family (backend-4b.log / backend-27b.log, see engine_log in src-tauri/src/main.rs)
+  for (const [name, f] of [["app diagnostics.log", "diagnostics.log"], ["engine log (4B)", "backend-4b.log"], ["engine log (27B)", "backend-27b.log"]]) {
     const fp = path.join(logDir, f);
     console.log(`--- ${name} (${fp}) ---\n` + (existsSync(fp) ? readFileSync(fp, "utf8").slice(-4000) : "(not written)"));
   }

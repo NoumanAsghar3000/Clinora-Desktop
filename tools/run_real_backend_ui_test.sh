@@ -21,3 +21,6 @@ node tools/real_backend_ui_test.mjs "http://127.0.0.1:$(cat "$MG_BRIDGE_ROOT/bri
 echo "=== B. a single model family (like the Windows e2e): the SAME steps the Windows e2e runs ==="
 start_bridge single 4b
 node tools/real_backend_e2e_steps.mjs "http://127.0.0.1:$(cat "$MG_BRIDGE_ROOT/bridge.port")/"
+echo "=== C. the dual-model steps of the Windows e2e (tools/e2e_dual_steps.mjs): real free RAM, second-model rule, two real engines, switch, unload ==="
+start_bridge dual
+node tools/real_backend_dual_steps.mjs "http://127.0.0.1:$(cat "$MG_BRIDGE_ROOT/bridge.port")/"
