@@ -415,11 +415,12 @@ jobs:
             }
           }
 
-      - name: Build an OLDER version (0.0.1) of the bundled installer for the upgrade test
-        if: matrix.bundle_webview2
+      - name: Build an OLDER version (0.0.1) of this installer variant for the upgrade test
         shell: pwsh
         run: |
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DAppVersion=0.0.1 /DFastCompress /DBundleWebView2 "/O$env:RUNNER_TEMP\old" installer\medgemma.iss
+          $defs = @('/DAppVersion=0.0.1', '/DFastCompress', "/O$env:RUNNER_TEMP\old")
+          if ('${{ matrix.bundle_webview2 }}' -eq 'true') { $defs += '/DBundleWebView2' }
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" @defs installer\medgemma.iss
           if ($LASTEXITCODE -ne 0) { throw 'ISCC (old version) failed' }
 
       # The installers are delivered first: a failing test below turns the job red but never hides the artifact.
@@ -430,27 +431,6 @@ jobs:
             out/*.exe
             out/SHA256SUMS.txt
           compression-level: 0     # already LZMA2-compressed
-
-      - name: LIFECYCLE (slim installer) - install / verify / uninstall, or correct refusal when WebView2 is absent
-        if: '!matrix.bundle_webview2'
-        shell: pwsh
-        run: |
-          $setup = (Get-ChildItem out\Clinora-Setup-*.exe | Where-Object { $_.Name -notlike '*with-WebView2*' } | Select-Object -First 1).FullName
-          $app = "$env:RUNNER_TEMP\SlimInstalled"
-          $hasWv2 = (Test-Path 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}') -or (Test-Path 'HKCU:\Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}')
-          $args = "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=`"$app`"","/COMPUTE=cpu","/MODELDIR=`"$env:RUNNER_TEMP\models`"","/LOG=`"$env:RUNNER_TEMP\slim.log`""
-          $p = Start-Process $setup -Wait -PassThru -ArgumentList $args
-          if ($hasWv2) {
-            "WebView2 present on this runner: slim installer must install cleanly (exit $($p.ExitCode))"
-            if ($p.ExitCode -ne 0) { Get-Content "$env:RUNNER_TEMP\slim.log" -Tail 30; throw 'slim silent install failed' }
-            ./tools/verify_install.ps1 -Phase installed -AppDir $app -Version $env:APP_VER
-            & "$app\unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES | Out-Null; Start-Sleep 4
-            ./tools/verify_install.ps1 -Phase uninstalled -AppDir $app
-          } else {
-            "No WebView2 on this runner: the slim installer must REFUSE (exit $($p.ExitCode)) and install nothing"
-            if ($p.ExitCode -eq 0) { throw 'slim installer should refuse without WebView2' }
-            if (Test-Path "$app\medgemma-offline.exe") { throw 'slim installer left files behind' }
-          }
 
       - name: EVIDENCE - drive the REAL wizard with the REAL mg-probe (keystrokes + screenshots + state assertions)
         if: matrix.bundle_webview2
@@ -464,26 +444,37 @@ jobs:
           ./tools/drive_wizard.ps1 -Setup $setup -ModelDir $good -OutDir "$env:RUNNER_TEMP\wizard-evidence"
 
       - name: Stop anything the wizard test left running (setup wizard, launched app, engines)
-        if: always() && matrix.bundle_webview2
+        if: always()
         shell: pwsh
         run: |
           Get-Process | Where-Object { $_.ProcessName -like 'Clinora-Setup*' -or $_.ProcessName -in 'medgemma-offline','llama-server','unins000' } |
             ForEach-Object { "stopping leftover: $($_.ProcessName) ($($_.Id))"; Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue }
           exit 0
 
-      - name: LIFECYCLE (bundled installer) - install OLD 0.0.1, UPGRADE to current, verify registration/shortcuts/stale-file cleanup
-        if: matrix.bundle_webview2
+      # BOTH installer variants get the SAME lifecycle (install OLD -> UPGRADE -> verify -> GPU choice -> e2e in WebView2 -> uninstall): the slim installer is
+      # not a lesser product. Without WebView2 on the runner the slim installer must instead REFUSE and install nothing.
+      - name: LIFECYCLE (${{ matrix.bundle_webview2 && 'bundled' || 'slim' }} installer) - install OLD 0.0.1, UPGRADE to current, verify registration/shortcuts/stale-file cleanup
         shell: pwsh
         run: |
+          $bundled = '${{ matrix.bundle_webview2 }}' -eq 'true'
           $old = (Get-ChildItem "$env:RUNNER_TEMP\old\*.exe" | Select-Object -First 1).FullName
-          $new = (Get-ChildItem out\Clinora-Setup-*-with-WebView2.exe | Select-Object -First 1).FullName
+          $new = if ($bundled) { (Get-ChildItem out\Clinora-Setup-*-with-WebView2.exe | Select-Object -First 1).FullName }
+                 else { (Get-ChildItem out\Clinora-Setup-*.exe | Where-Object { $_.Name -notlike '*with-WebView2*' } | Select-Object -First 1).FullName }
           $app = "$env:RUNNER_TEMP\MedGemmaInstalled"
-          $common = "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=`"$app`"","/TASKS=desktopicon","/COMPUTE=cpu","/MODELDIR=`"$env:RUNNER_TEMP\models`""
-          $p = Start-Process $old -Wait -PassThru -ArgumentList ($common + "/LOG=`"$env:RUNNER_TEMP\old.log`"")
-          if ($p.ExitCode -ne 0) { Get-Content "$env:RUNNER_TEMP\old.log" -Tail 40; throw 'install of the OLD version failed' }
+          $common = "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=`\"$app`\"","/TASKS=desktopicon","/COMPUTE=cpu","/MODELDIR=`\"$env:RUNNER_TEMP\models`\""
+          $p = Start-Process $old -Wait -PassThru -ArgumentList ($common + "/LOG=`\"$env:RUNNER_TEMP\old.log`\"")
+          if ($p.ExitCode -ne 0) {
+            # the slim installer REFUSES when WebView2 is missing (its own check, written to the setup log): then nothing may be installed
+            if (-not $bundled -and (Select-String -Path "$env:RUNNER_TEMP\old.log" -Pattern 'REFUSED: Microsoft Edge WebView2 Runtime not found' -Quiet)) {
+              "No WebView2 on this runner: the slim installer refused, as designed"
+              if (Test-Path "$app\medgemma-offline.exe") { throw 'slim installer refused but left files behind' }
+              exit 0
+            }
+            Get-Content "$env:RUNNER_TEMP\old.log" -Tail 40; throw 'install of the OLD version failed'
+          }
           ./tools/verify_install.ps1 -Phase installed -AppDir $app -Version '0.0.1' -DesktopIcon
           'stale' | Set-Content "$app\backend\cpu\stale-from-old.dll"          # must disappear on upgrade
-          $p = Start-Process $new -Wait -PassThru -ArgumentList ($common + "/LOG=`"$env:RUNNER_TEMP\upgrade.log`"")
+          $p = Start-Process $new -Wait -PassThru -ArgumentList ($common + "/LOG=`\"$env:RUNNER_TEMP\upgrade.log`\"")
           if ($p.ExitCode -ne 0) { Get-Content "$env:RUNNER_TEMP\upgrade.log" -Tail 40; throw 'UPGRADE install failed' }
           if (-not (Select-String -Path "$env:RUNNER_TEMP\upgrade.log" -Pattern 'UPGRADE: previous version 0.0.1')) { throw 'upgrade was not detected in the setup log' }
           ./tools/verify_install.ps1 -Phase installed -AppDir $app -Version $env:APP_VER -DesktopIcon
@@ -491,16 +482,28 @@ jobs:
           $j = Get-Content "$app\install.json" -Raw | ConvertFrom-Json
           if ($j.compute -ne 'cpu' -or -not $j.model_dir) { throw 'install.json content wrong' }
           "APP_DIR=$app" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          # what this variant installed, file by file (compared with the other variant in the verify-artifacts job)
+          $variant = if ($bundled) { 'with-webview2' } else { 'slim' }
+          ./tools/installed_manifest.ps1 -AppDir $app -Out "$env:RUNNER_TEMP\manifest\manifest.txt"
+
+      - name: Upload the install manifest (slim and bundled are compared in verify-artifacts)
+        if: env.APP_DIR != ''
+        uses: actions/upload-artifact@v6
+        with:
+          name: install-manifest-${{ matrix.bundle_webview2 && 'with-webview2' || 'slim' }}
+          path: ${{ runner.temp }}/manifest/manifest.txt
+          if-no-files-found: error
 
       # CPU and GPU are independent choices. The CPU installs above never needed a GPU (this runner has none). Here the GPU choice is
       # made silently: with no GPU it must be REFUSED without touching the existing CPU installation; with a GPU it must install the
       # Vulkan engine next to the CPU engine.
       - name: INSTALLER - CPU and GPU choices are independent (a GPU choice is only accepted when a GPU exists; CPU never needs one)
-        if: matrix.bundle_webview2
+        if: env.APP_DIR != ''
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $new = (Get-ChildItem out\Clinora-Setup-*-with-WebView2.exe | Select-Object -First 1).FullName
+          $new = if ('${{ matrix.bundle_webview2 }}' -eq 'true') { (Get-ChildItem out\Clinora-Setup-*-with-WebView2.exe | Select-Object -First 1).FullName }
+                 else { (Get-ChildItem out\Clinora-Setup-*.exe | Where-Object { $_.Name -notlike '*with-WebView2*' } | Select-Object -First 1).FullName }
           $app = $env:APP_DIR
           $hw = @{}
           (& "$app\tools\mg-probe.exe" hw) | ForEach-Object { if ($_ -match '^(\w+)=(.*)$') { $hw[$Matches[1]] = $Matches[2] } }
@@ -524,7 +527,7 @@ jobs:
       # TXT / PDF / PNG attachments, camera capture and its failure modes, structured answer, native-save PDF. The browser arguments for the
       # debug port and the fake camera are injected through the API (MG_TEST_BROWSER_ARGS), see src-tauri/src/main.rs.
       - name: E2E in REAL WebView2 - launch installed app with a MISSING model folder, re-link, attach, camera, chat, save PDF
-        if: matrix.bundle_webview2
+        if: env.APP_DIR != ''
         shell: pwsh
         run: |
           $good = "$env:RUNNER_TEMP\e2e-models"
@@ -538,8 +541,32 @@ jobs:
           node tools/e2e_webview.mjs 2>&1 | Tee-Object -FilePath "$env:WORK_DIR\e2e-console.txt"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      # BLOCKING: the two-model features in the REAL WebView2 of the installed app (both installer variants): the real free-RAM reading compared with the OS's own
+      # figure, the exact second-model refusal, TWO real llama-server.exe processes side by side, switching, per-model unload, the Model Selection dialog.
+      # The steps are tools/e2e_dual_steps.mjs, which also runs on Linux against the real backend (tools/run_real_backend_ui_test.sh, part C).
+      - name: E2E in REAL WebView2 - TWO models (real free RAM, second-model rule, two real llama-server.exe, switch, unload)
+        if: env.APP_DIR != ''
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pip install gguf numpy
+          $dual = "$env:RUNNER_TEMP\e2e-dual-models"
+          Remove-Item $dual -Recurse -Force -ErrorAction SilentlyContinue
+          python tools/make_tiny_mmproj.py "$env:RUNNER_TEMP\mmproj.gguf"
+          if ($LASTEXITCODE -ne 0) { throw 'could not build the tiny projector' }
+          foreach ($f in '27b', '4b') {
+            New-Item -ItemType Directory -Force "$dual\$f" | Out-Null
+            python tools/make_tiny_gemma3.py "$dual\$f\medgemma-$f-it-Q8_0.gguf" q8_0 "medgemma-$f-it-tiny"
+            if ($LASTEXITCODE -ne 0) { throw "could not build the tiny $f model" }
+            Copy-Item "$env:RUNNER_TEMP\mmproj.gguf" "$dual\$f\mmproj-medgemma-$f-it-F16.gguf"
+          }
+          $env:APP_EXE = "$env:APP_DIR\medgemma-offline.exe"; $env:DUAL_MODELS = $dual; $env:WORK_DIR = "$env:RUNNER_TEMP\e2e-dual-work"
+          New-Item -ItemType Directory -Force $env:WORK_DIR | Out-Null
+          node tools/e2e_windows_dual.mjs 2>&1 | Tee-Object -FilePath "$env:WORK_DIR\e2e-dual-console.txt"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: UNINSTALL - silent, then verify ZERO leftovers (files, shortcuts, registry, user data, processes)
-        if: always() && matrix.bundle_webview2 && env.APP_DIR != ''
+        if: always() && env.APP_DIR != ''
         shell: pwsh
         run: |
           Get-Process -Name medgemma-offline,llama-server -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
@@ -549,10 +576,10 @@ jobs:
           ./tools/verify_install.ps1 -Phase uninstalled -AppDir $env:APP_DIR
 
       - name: Upload test evidence (wizard screenshots + state log, e2e console + app log + results + saved PDF, setup logs)
-        if: always() && matrix.bundle_webview2
+        if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: test-evidence
+          name: test-evidence-${{ matrix.bundle_webview2 && 'with-webview2' || 'slim' }}
           if-no-files-found: warn
           path: |
             ${{ runner.temp }}/wizard-evidence/**
@@ -560,6 +587,10 @@ jobs:
             ${{ runner.temp }}/e2e-work/app.log
             ${{ runner.temp }}/e2e-work/e2e-results.json
             ${{ runner.temp }}/e2e-work/saved-report.pdf
+            ${{ runner.temp }}/e2e-dual-work/e2e-dual-console.txt
+            ${{ runner.temp }}/e2e-dual-work/e2e-dual-results.json
+            ${{ runner.temp }}/e2e-dual-work/app-dual-*.log
+            ${{ runner.temp }}/slim.log
             ${{ runner.temp }}/old.log
             ${{ runner.temp }}/upgrade.log
             ${{ runner.temp }}/gpu-choice.log
@@ -595,3 +626,12 @@ jobs:
         with: { python-version: "3.12" }
       - name: Check both installers (real Inno Setup executables, sizes, SHA-256 sums, bundled > slim)
         run: python tools/check_artifacts.py artifacts
+      # the two installers were each installed for real on their own runner and every file of the installation was listed: they must hold the same files
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: install-manifest-*
+          path: manifests
+      - name: Slim and WebView2-bundled installations contain the same files (all features in both)
+        run: |
+          python tools/compare_manifests.py --selftest
+          python tools/compare_manifests.py manifests/install-manifest-slim/manifest.txt manifests/install-manifest-with-webview2/manifest.txt --allow-missing
