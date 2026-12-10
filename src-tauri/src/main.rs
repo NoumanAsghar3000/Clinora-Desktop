@@ -752,6 +752,17 @@ mod dual_tests {
     use tauri::Listener;
     use std::{fs, io::Write, os::unix::fs::PermissionsExt, path::Path};
 
+    /// The tests below steer the app through PROCESS-WIDE environment variables (HOME, XDG_*, MG_TEST_MEMORY_GB, MG_TEST_FREE_GB, MG_TEST_KEEP_REAL_FREE_RAM,
+    /// MG_TEST_ENGINE_ROOT). `cargo test` runs tests on parallel threads of ONE process, so two of them at once read each other's free-RAM override
+    /// (the real-engine test keeps the machine's REAL free RAM, which on a small CI runner is below the 16 GB the other test needs for 4B 16-bit: a
+    /// flaky "At least 16 GB free RAM is required ..."). Every test takes this lock first, so they run one after the other, each from a clean slate.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());      // a failed test must not make the next one fail too
+        for k in ["MG_TEST_FREE_GB", "MG_TEST_KEEP_REAL_FREE_RAM", "MG_TEST_MEMORY_GB", "MG_TEST_ENGINE_ROOT", "MG_TEST_PICK_FOLDER", "MG_TEST_SAVE_PATH"] { std::env::remove_var(k); }
+        g
+    }
+
     const FAKE: &str = r###"#!/usr/bin/env python3
 import sys, os, json, time
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -814,6 +825,7 @@ HTTPServer(("127.0.0.1", port), H).serve_forever()
 
     #[test]
     fn two_models_unload_first_rule_memory_sums_restriction_and_fine_tunes() {
+        let _serial = serial();
         let root = std::env::temp_dir().join(format!("mg_dual_{}", std::process::id())); let _ = fs::remove_dir_all(&root); fs::create_dir_all(&root).unwrap();
         for (k, v) in [("HOME", "home"), ("XDG_DATA_HOME", "home/data"), ("XDG_CONFIG_HOME", "home/cfg"), ("XDG_CACHE_HOME", "home/cache")] { std::env::set_var(k, root.join(v)); }
         let app_root = root.join("app"); engines(&app_root); std::env::set_var("MG_TEST_ENGINE_ROOT", &app_root); std::env::set_var("MG_TEST_MEMORY_GB", "128");
@@ -946,6 +958,7 @@ HTTPServer(("127.0.0.1", port), H).serve_forever()
 
     #[test]
     fn two_real_llama_servers_run_together() {
+        let _serial = serial();
         let Ok(real) = std::env::var("MG_REAL_LLAMA_DIR") else { println!("MG_REAL_LLAMA_DIR not set: real-engine test skipped"); return; };
         let tools = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tools");
         let root = std::env::temp_dir().join(format!("mg_real_dual_{}", std::process::id())); let _ = fs::remove_dir_all(&root); fs::create_dir_all(&root).unwrap();
@@ -1069,6 +1082,7 @@ HTTPServer(("127.0.0.1", port), H).serve_forever()
     #[test]
     #[ignore]
     fn real_backend_bridge() {
+        let _serial = serial();
         let Ok(real) = std::env::var("MG_REAL_LLAMA_DIR") else { panic!("MG_REAL_LLAMA_DIR is required"); };
         let tools = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tools");
         let root = PathBuf::from(std::env::var("MG_BRIDGE_ROOT").unwrap_or_else(|_| std::env::temp_dir().join("mg_bridge").display().to_string()));
