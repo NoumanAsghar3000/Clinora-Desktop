@@ -78,6 +78,10 @@ jobs:
           sudo apt-get update && sudo apt-get install -y rpm gnupg debsigs binutils
           bash tools/test_sign_linux.sh
 
+      # the logic of the Fedora install/remove check (what counts as a leftover, how every signature outcome is judged), against stub dnf/rpm commands
+      - name: Fedora rpm check - logic test against stubs
+        run: bash tools/test_fedora_rpm_check.sh
+
       - name: Shell tests - update check + the REAL load / unload commands against fake engines (two models, unload-first rule, memory sums, MedGemma-only restriction; needs GTK/WebKit dev packages and python3)
         run: |
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libxdo-dev
@@ -461,8 +465,8 @@ jobs:
           $new = if ($bundled) { (Get-ChildItem out\Clinora-Setup-*-with-WebView2.exe | Select-Object -First 1).FullName }
                  else { (Get-ChildItem out\Clinora-Setup-*.exe | Where-Object { $_.Name -notlike '*with-WebView2*' } | Select-Object -First 1).FullName }
           $app = "$env:RUNNER_TEMP\MedGemmaInstalled"
-          $common = "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=`\"$app`\"","/TASKS=desktopicon","/COMPUTE=cpu","/MODELDIR=`\"$env:RUNNER_TEMP\models`\""
-          $p = Start-Process $old -Wait -PassThru -ArgumentList ($common + "/LOG=`\"$env:RUNNER_TEMP\old.log`\"")
+          $common = "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=`"$app`"","/TASKS=desktopicon","/COMPUTE=cpu","/MODELDIR=`"$env:RUNNER_TEMP\models`""
+          $p = Start-Process $old -Wait -PassThru -ArgumentList ($common + "/LOG=`"$env:RUNNER_TEMP\old.log`"")
           if ($p.ExitCode -ne 0) {
             # the slim installer REFUSES when WebView2 is missing (its own check, written to the setup log): then nothing may be installed
             if (-not $bundled -and (Select-String -Path "$env:RUNNER_TEMP\old.log" -Pattern 'REFUSED: Microsoft Edge WebView2 Runtime not found' -Quiet)) {
@@ -474,7 +478,7 @@ jobs:
           }
           ./tools/verify_install.ps1 -Phase installed -AppDir $app -Version '0.0.1' -DesktopIcon
           'stale' | Set-Content "$app\backend\cpu\stale-from-old.dll"          # must disappear on upgrade
-          $p = Start-Process $new -Wait -PassThru -ArgumentList ($common + "/LOG=`\"$env:RUNNER_TEMP\upgrade.log`\"")
+          $p = Start-Process $new -Wait -PassThru -ArgumentList ($common + "/LOG=`"$env:RUNNER_TEMP\upgrade.log`"")
           if ($p.ExitCode -ne 0) { Get-Content "$env:RUNNER_TEMP\upgrade.log" -Tail 40; throw 'UPGRADE install failed' }
           if (-not (Select-String -Path "$env:RUNNER_TEMP\upgrade.log" -Pattern 'UPGRADE: previous version 0.0.1')) { throw 'upgrade was not detected in the setup log' }
           ./tools/verify_install.ps1 -Phase installed -AppDir $app -Version $env:APP_VER -DesktopIcon
