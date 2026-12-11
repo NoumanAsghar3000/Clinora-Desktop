@@ -536,6 +536,13 @@ jobs:
         run: |
           $good = "$env:RUNNER_TEMP\e2e-models"
           if (-not (Test-Path "$good\4b")) { New-Item -ItemType Directory -Force "$good\4b" | Out-Null; python tools/make_tiny_gemma3.py "$good\4b\medgemma-4b-it-F32.gguf" }
+          # the tiny vision projector (mmproj) next to the model: the model is then MULTIMODAL like the real MedGemma, so the image step sends a real request with
+          # images to the real llama-server.exe (a text-only model makes the app refuse images by design). E2E_EXPECT_VISION makes a projector that fails to pair a hard failure.
+          if (-not (Test-Path "$good\4b\mmproj-medgemma-4b-it-F16.gguf")) {
+            python tools/make_tiny_mmproj.py "$good\4b\mmproj-medgemma-4b-it-F16.gguf"
+            if ($LASTEXITCODE -ne 0) { throw 'could not build the tiny vision projector' }
+          }
+          $env:E2E_EXPECT_VISION = '1'
           # simulate: the folder the installer recorded has been moved/deleted
           '{ "compute": "cpu", "model_dir": "C:\\does-not-exist-medgemma" }' | Set-Content -Encoding utf8 "$env:APP_DIR\install.json"
           Remove-Item "$env:APPDATA\com.nouman.medgemma.offline" -Recurse -Force -ErrorAction SilentlyContinue
