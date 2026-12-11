@@ -238,13 +238,28 @@ try {
   await click("#cam-cancel");
   await ev(`(()=>{ navigator.mediaDevices.getUserMedia = window.__gum; return true })()`);
 
-  // 5a) ONE request carrying text + CSV + TXT + PDF + PNG + DOCX + camera photo. The tiny CI model has no vision projector, so the REAL
-  //     llama-server must answer "image input is not supported ... mmproj": that proves the image parts arrived in the request.
+  // 5a) ONE request carrying text + CSV + TXT + PDF + PNG + DOCX + camera photo.
+  //     * With a vision projector (mmproj) next to the model - what CI stages (E2E_EXPECT_VISION=1) - the model is multimodal and the REAL llama-server.exe must
+  //       ANSWER this request: that proves the images (PNG, PDF pages, camera photo) arrive in the request and the vision path runs on Windows.
+  //     * Without one the model is text-only and the app itself must refuse to send images and say why (it never sends them to a server that cannot read them).
+  const badgeNow = await text("#badge");
+  const vision = /vision/.test(badgeNow);
+  check("the loaded model is multimodal (its folder holds a vision projector)", vision || process.env.E2E_EXPECT_VISION !== "1", badgeNow.replace(/\s+/g, " "));
   await ev(`(()=>{const i=document.getElementById('input'); i.value='Please assess this case.'; i.dispatchEvent(new Event('input',{bubbles:true})); return true})()`);
+  const before5a = await ev(`document.querySelectorAll('.msg.assistant').length`);
   await click("#send");
-  await waitFor(`/image input is not supported/i.test(document.querySelector('.msg.assistant:last-child .bubble')?.innerText||'')`, 120000, "server reply about image input");
-  check("text + CSV + TXT + PDF + PNG + DOCX + camera photo sent in ONE request; the real server received the image parts", true, await ev(`document.querySelector('.msg.assistant:last-child .bubble').innerText.replace(/\\s+/g,' ')`));
-  await waitFor(`document.getElementById('send').textContent.trim() !== '\u25A0'`, 30000, "send button back to idle");
+  if (vision) {
+    // an answer shows an action bar; an error shows a red note in the NEW assistant bubble: fail at once with the words on screen
+    await waitFor(`(()=>{const a=[...document.querySelectorAll('.msg.assistant')]; return a.length>${before5a} && !!a[a.length-1].querySelector('.actions button')})()`, 240000, "multimodal answer to the request with images",
+      `(()=>{const a=[...document.querySelectorAll('.msg.assistant')]; if(a.length<=${before5a}) return ''; const e=a[a.length-1].querySelector('.err'); return e?e.innerText:''})()`);
+    const a5 = await ev(`(()=>{const a=[...document.querySelectorAll('.msg.assistant')]; return a[a.length-1].querySelector('.bubble').innerText.replace(/\\s+/g,' ')})()`);
+    check("text + CSV + TXT + PDF + PNG + DOCX + camera photo sent in ONE request; the real multimodal server answered (images accepted)", a5.trim().length > 3 && !/image input is not supported/i.test(a5), a5);
+  } else {
+    await waitFor(`/text-only/i.test(([...document.querySelectorAll('.msg.assistant')].pop()||{innerText:''}).innerText)`, 20000, "the app's text-only message");
+    const a5 = await ev(`[...document.querySelectorAll('.msg.assistant')].pop().innerText.replace(/\\s+/g,' ')`);
+    check("text-only model: the app refuses to send images and says why (mmproj hint), nothing is sent to the server", /text-only/i.test(a5) && /mmproj/i.test(a5), a5);
+  }
+  await waitFor(`document.getElementById('send').textContent.trim() !== '\\u25A0'`, 30000, "send button back to idle");
 
   // 5b) text-only request (documents only) -> successful streamed answer
   await setFiles([csv, txt, pdfPath, docxPath]);
@@ -254,15 +269,15 @@ try {
   const bubblesBefore = await ev(`document.querySelectorAll('.msg.assistant').length`);
   await click("#send");
   // an answer shows an action bar; an error shows a red note in the NEW assistant bubble: fail at once with the server's own words
-  await waitFor(`!!document.querySelector('.msg.assistant .actions button')`, 240000, "assistant answer",
+  await waitFor(`(()=>{const a=[...document.querySelectorAll('.msg.assistant')]; return a.length>${bubblesBefore} && !!a[a.length-1].querySelector('.actions button')})()`, 240000, "assistant answer",
     `(()=>{const a=[...document.querySelectorAll('.msg.assistant')]; if(a.length<=${bubblesBefore}) return ''; const e=a[a.length-1].querySelector('.err'); return e?e.innerText:''})()`);
-  const ans = await ev(`document.querySelector('.msg.assistant .actions').closest('.bubble').innerText`);
+  const ans = await ev(`(()=>{const a=[...document.querySelectorAll('.msg.assistant')]; return a[a.length-1].querySelector('.actions').closest('.bubble').innerText})()`);
   check("documents (CSV/TXT/PDF/DOCX) answered by the local server (streamed)", ans.trim().length > 5, ans.replace(/\s+/g, " "));
-  const actions = await ev(`document.querySelector('.msg.assistant .actions').innerText`);
+  const actions = await ev(`(()=>{const a=[...document.querySelectorAll('.msg.assistant')]; return a[a.length-1].querySelector('.actions').innerText})()`);
   check("measured tokens/second shown after the answer", /tok\/s measured/.test(actions), actions);
 
   // 6) PDF report: form -> offline PDF -> save (native dialog replaced by MG_TEST_SAVE_PATH)
-  await click(".msg.assistant .actions button");
+  await ev(`(()=>{const a=[...document.querySelectorAll('.msg.assistant')]; a[a.length-1].querySelector('.actions button').click(); return true})()`);
   await waitFor(`!document.getElementById('case').hidden`, 5000, "case dialog");
   await ev(`(()=>{const s=(id,v)=>{const e=document.getElementById(id); e.value=v; e.dispatchEvent(new Event('input',{bubbles:true}))}; s('c-name','CI Test Patient'); s('c-id','MRN-0001'); s('c-age','54 / F'); s('c-doc','Dr CI'); return true})()`);
   await click("#case-save");
