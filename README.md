@@ -22,34 +22,6 @@ Clinora runs completely offline after installation. You download the model files
 
 > **Tip:** Prefer the **with-WebView2** Windows installer on clean Windows 10 / LTSC machines.
 
-### Download via Terminal (One-Click)
-
-**Windows (PowerShell)**
-
-```powershell
-# Recommended – with WebView2 runtime
-Invoke-WebRequest -Uri "https://github.com/NoumanAsghar3000/Clinora-Desktop/releases/download/v1.0.0/Clinora-v1.0.0-Windows-x64-with-WebView2.exe" -OutFile "Clinora-with-WebView2.exe"
-
-# Slim installer (WebView2 must already be installed)
-Invoke-WebRequest -Uri "https://github.com/NoumanAsghar3000/Clinora-Desktop/releases/download/v1.0.0/Clinora-v1.0.0-Windows-x64.exe" -OutFile "Clinora-slim.exe"
-```
-
-**Linux (Terminal)**
-
-```bash
-# AppImage (universal)
-wget https://github.com/NoumanAsghar3000/Clinora-Desktop/releases/download/v1.0.0/Clinora_1.0.0_amd64.AppImage
-chmod +x Clinora_1.0.0_amd64.AppImage
-
-# .deb (Ubuntu / Debian / Mint)
-wget https://github.com/NoumanAsghar3000/Clinora-Desktop/releases/download/v1.0.0/Clinora_1.1.0_amd64.deb
-sudo dpkg -i Clinora_1.1.0_amd64.deb
-
-# .rpm (Fedora / RHEL / CentOS)
-wget https://github.com/NoumanAsghar3000/Clinora-Desktop/releases/download/v1.0.0/Clinora-1.1.0-1.x86_64.rpm
-sudo rpm -i Clinora-1.1.0-1.x86_64.rpm
-```
-
 ---
 
 ## 2. Download Model Files (Required)
@@ -171,7 +143,7 @@ models/
 6. Finish and launch Clinora.
 
 ### Linux
-1. Download AppImage / `.deb` / `.rpm` from the table above (or use the terminal commands).
+1. Download AppImage / `.deb` / `.rpm` from the table above.
 2. Install the package (or make AppImage executable: `chmod +x Clinora_*.AppImage`).
 3. Launch the app → **Model → Change Model Folder** and select your models folder.
 
