@@ -12,15 +12,13 @@ Clinora runs completely offline after installation. You download the model files
 
 ## 1. Download App (Windows & Linux)
 
-Go to the latest **Releases** page and download the installer for your system:
-
 | Platform | File | Description | Download |
-|----------|------|-------------|----------|
-| **Windows** | `Clinora-Setup-*-slim.exe` | Slim installer (requires WebView2 already installed) | [Releases](../../releases) |
-| **Windows** | `Clinora-Setup-*-with-WebView2.exe` | Recommended – includes WebView2 runtime | [Releases](../../releases) |
-| **Linux** | `Clinora-*.AppImage` | Universal AppImage (most distributions) | [Releases](../../releases) |
-| **Linux** | `Clinora_*.deb` | For Ubuntu / Debian / Linux Mint / Pop!_OS | [Releases](../../releases) |
-| **Linux** | `Clinora-*.rpm` | For Fedora / RHEL / CentOS / AlmaLinux / Rocky | [Releases](../../releases) |
+|----------|------|-------------|---------|
+| **Windows** | `Clinora-v1.0.0-Windows-x64.exe` | Slim installer (requires WebView2 already installed) | [Download](https://github.com/NoumanAsghar3000/Clinora-Desktop/releases/download/v1.0.0/Clinora-v1.0.0-Windows-x64.exe) |
+| **Windows** | `Clinora-v1.0.0-Windows-x64-with-WebView2.exe` | **Recommended** – includes WebView2 runtime | [Download](https://github.com/NoumanAsghar3000/Clinora-Desktop/releases/download/v1.0.0/Clinora-v1.0.0-Windows-x64-with-WebView2.exe) |
+| **Linux** | `Clinora_1.0.0_amd64.AppImage` | Universal AppImage (most distributions) | [Download](https://github.com/NoumanAsghar3000/Clinora-Desktop/releases/download/v1.0.0/Clinora_1.0.0_amd64.AppImage) |
+| **Linux** | `Clinora_1.1.0_amd64.deb` | For Ubuntu / Debian / Linux Mint / Pop!_OS | [Download](https://github.com/NoumanAsghar3000/Clinora-Desktop/releases/download/v1.0.0/Clinora_1.1.0_amd64.deb) |
+| **Linux** | `Clinora-1.1.0-1.x86_64.rpm` | For Fedora / RHEL / CentOS / AlmaLinux / Rocky | [Download](https://github.com/NoumanAsghar3000/Clinora-Desktop/releases/download/v1.0.0/Clinora-1.1.0-1.x86_64.rpm) |
 
 > **Tip:** Prefer the **with-WebView2** Windows installer on clean Windows 10 / LTSC machines.
 
@@ -67,19 +65,40 @@ Keep both files in the **same folder**.
 >   huggingface-cli download kelkalot/medgemma-4b-it-GGUF --include "medgemma-4b-it-Q8_0.gguf" "mmproj-medgemma-4b-it-Q8_0.gguf" --local-dir ./4b
 >   ```
 
-### Alternative Repositories (if kelkalot is rate-limited)
+### Alternative Repositories
 
-| Source | 8-bit Model | 16-bit Model | mmproj |
-|--------|-------------|--------------|--------|
-| [unsloth/medgemma-4b-it-GGUF](https://huggingface.co/unsloth/medgemma-4b-it-GGUF) | `medgemma-4b-it-Q8_0.gguf` | `medgemma-4b-it-BF16.gguf` | `mmproj-F16.gguf` |
-| [mradermacher/medgemma-4b-it-GGUF](https://huggingface.co/mradermacher/medgemma-4b-it-GGUF) | `medgemma-4b-it.Q8_0.gguf` | `medgemma-4b-it.f16.gguf` | `medgemma-4b-it.mmproj-f16.gguf` |
-
-For **MedGemma 27B**, use:  
-[unsloth/medgemma-27b-it-GGUF](https://huggingface.co/unsloth/medgemma-27b-it-GGUF)
+| Source | Link |
+|--------|------|
+| Unsloth 4B | [unsloth/medgemma-4b-it-GGUF](https://huggingface.co/unsloth/medgemma-4b-it-GGUF) |
+| mradermacher 4B | [mradermacher/medgemma-4b-it-GGUF](https://huggingface.co/mradermacher/medgemma-4b-it-GGUF) |
+| Unsloth 27B | [unsloth/medgemma-27b-it-GGUF](https://huggingface.co/unsloth/medgemma-27b-it-GGUF) |
 
 ---
 
-## 3. Recommended Folder Structure
+## 3. App Screenshots
+
+| Step | Preview |
+| :--- | :--- |
+| **1. Model Folder Re-link Dialog** | <img src="screenshots/01-relink-dialog.png" alt="Relink Dialog" width="750" /> |
+| **2. Model Menu** | <img src="screenshots/02-model-menu.png" alt="Model Menu" width="750" /> |
+| **2a. Model Selection** | <img src="screenshots/02a-model-selection.png" alt="Model Selection" width="750" /> |
+| **2b. About Screen** | <img src="screenshots/02b-about.png" alt="About Screen" width="750" /> |
+| **2c. Model Selection Control** | <img src="screenshots/02c-msel-control.png" alt="Model Selection Control" width="750" /> |
+| **2d. MedGemma Only Mode** | <img src="screenshots/02d-only-medgemma.png" alt="MedGemma Only" width="750" /> |
+| **3. Memory Menu** | <img src="screenshots/03-memory-menu.png" alt="Memory Menu" width="750" /> |
+| **3b. Low Memory Red Warning** | <img src="screenshots/03b-red-warning.png" alt="Red Warning" width="750" /> |
+| **3c. CPU / Hardware Notice** | <img src="screenshots/03c-no-cpu.png" alt="No CPU Warning" width="750" /> |
+| **4. Plain Text Answer** | <img src="screenshots/04-plain-answer.png" alt="Plain Answer" width="750" /> |
+| **4b. Radiology Chip** | <img src="screenshots/04b-radiology-chip.png" alt="Radiology Chip" width="750" /> |
+| **4c. Structured Report Cards** | <img src="screenshots/04c-report-cards.png" alt="Report Cards" width="750" /> |
+| **5. Report Export Dialog** | <img src="screenshots/05-report-dialog.png" alt="Report Dialog" width="750" /> |
+| **6. Camera Capture** | <img src="screenshots/06-camera.png" alt="Camera Capture" width="750" /> |
+| **7. Update Notice** | <img src="screenshots/07-update-notice.png" alt="Update Notice" width="750" /> |
+| **8. Theme Settings** | <img src="screenshots/08-theme.png" alt="Theme Settings" width="750" /> |
+
+---
+
+## 4. Recommended Folder Structure
 
 ```
 models/
@@ -93,14 +112,12 @@ models/
     mmproj-F16.gguf
 ```
 
-You can also point the app at a single `4b` or `27b` folder.
-
 ---
 
-## 4. Installation Steps
+## 5. Installation Steps
 
 ### Windows
-1. Download the installer from the [Releases](../../releases) page (prefer `-with-WebView2`).
+1. Download the installer from the table above (prefer **with-WebView2**).
 2. Run the installer.
 3. Choose install location (default: `C:\Program Files\Clinora`).
 4. Select CPU or GPU.
@@ -108,13 +125,13 @@ You can also point the app at a single `4b` or `27b` folder.
 6. Finish and launch Clinora.
 
 ### Linux
-1. Download AppImage / `.deb` / `.rpm` from the [Releases](../../releases) page.
-2. Install the package (or make AppImage executable).
+1. Download AppImage / `.deb` / `.rpm` from the table above.
+2. Install the package (or make AppImage executable: `chmod +x Clinora_*.AppImage`).
 3. Launch the app → **Model → Change Model Folder** and select your models folder.
 
 ---
 
-## 5. First Launch
+## 6. First Launch
 
 1. Open Clinora.
 2. If the model folder is missing or moved, the app shows:  
