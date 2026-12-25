@@ -4,7 +4,7 @@ Clinora Desktop is a fully offline, multimodal medical AI desktop application po
 
 It allows users to analyze medical images, X-rays, PDFs, and documents locally on their computers without cloud-based AI inference or sending patient data to external AI services.
 
-![Clinora welcome screen](screenshots/6-welcome.png)
+![Clinora Main Window](screenshots/6-main-window.png)
 
 ## Key Features
 
@@ -32,7 +32,8 @@ Download the latest version from the [Releases](https://github.com/NoumanAsghar3
 | **Linux** | `Clinora_1.1.0_amd64.deb` | For Ubuntu / Debian / Linux Mint / Pop!_OS | [Download](https://github.com/NoumanAsghar3000/Clinora-Desktop/releases/download/v1.0.0/Clinora_1.1.0_amd64.deb) |
 | **Linux** | `Clinora-1.1.0-1.x86_64.rpm` | For Fedora / RHEL / CentOS / AlmaLinux / Rocky | [Download](https://github.com/NoumanAsghar3000/Clinora-Desktop/releases/download/v1.0.0/Clinora-1.1.0-1.x86_64.rpm) |
 
-> **Tip:** Prefer the **with-WebView2** Windows installer on clean Windows 10 / LTSC machines.
+> **Tip:** Prefer the **with-WebView2** Windows installer on clean Windows 10 / LTSC machines.  
+> **Note:** All packages above belong to the **v1.0.0** release. Linux `.deb` / `.rpm` filenames include `1.1.0` from the internal package revision used at build time; the published release tag is **v1.0.0**.
 
 ## Technology
 
@@ -109,97 +110,97 @@ Keep both files in the **same folder**.
 
 **1. Destination** — Choose the installation directory.
 
-![Destination](screenshots/1-destination.png)
+![Clinora installer destination](screenshots/1-destination.png)
 
 **2. Processor – CPU** — Select CPU as the compute device.
 
-![CPU Selection](screenshots/2-processor-cpu.png)
+![Clinora CPU selection](screenshots/2-processor-cpu.png)
 
 **2b. No CPU Available** — Red warning when CPU is not available. Next button stays disabled.
 
-![No CPU Warning](screenshots/2b-no-cpu.png)
+![Clinora no CPU warning](screenshots/2b-no-cpu.png)
 
 **3. Processor – GPU** — Select GPU when available for faster inference.
 
-![GPU Selection](screenshots/3-processor-gpu.png)
+![Clinora GPU selection](screenshots/3-processor-gpu.png)
 
 **4. Model Page** — Select the folder containing MedGemma model files during installation.
 
-![Model Page](screenshots/4-model-page.png)
+![Clinora model folder selection](screenshots/4-model-page.png)
 
 ### Runtime Warnings & Safety
 
 **5. Red Memory Warning** — Clear red warning when free RAM is insufficient.
 
-![Red Warning](screenshots/5-red-warning.png)
+![Clinora low memory warning](screenshots/5-red-warning.png)
 
 **5b. Forced Banner** — Persistent safety banner when hardware limits are exceeded.
 
-![Forced Banner](screenshots/5b-forced-banner.png)
+![Clinora forced safety banner](screenshots/5b-forced-banner.png)
 
 **5c. Re-link Dialog** — When the model folder is moved or deleted, reconnect it from this dialog.
 
-![Relink Dialog](screenshots/5c-relink-dialog.png)
+![Clinora model re-link dialog](screenshots/5c-relink-dialog.png)
 
 **5d. MedGemma Only** — App strictly accepts only MedGemma models and rejects others.
 
-![MedGemma Only](screenshots/5d-only-medgemma.png)
+![Clinora MedGemma-only restriction](screenshots/5d-only-medgemma.png)
 
 ### Main Application
 
 **6. Welcome Screen** — Shown after successful model connection.
 
-![Welcome](screenshots/6-welcome.png)
+![Clinora welcome screen](screenshots/6-welcome.png)
 
 **6b. Theme Settings** — Light and dark theme support.
 
-![Theme](screenshots/6b-theme.png)
+![Clinora theme settings](screenshots/6b-theme.png)
 
 **6c. Model Menu** — Choose model size (4B / 27B), quantization (8-bit / 16-bit), and CPU or GPU.
 
-![Model Menu](screenshots/6c-model-menu.png)
+![Clinora model menu](screenshots/6c-model-menu.png)
 
 **6d. Model Selection** — Appears only when both 4B and 27B models are available.
 
-![Model Selection](screenshots/6d-model-selection.png)
+![Clinora model selection](screenshots/6d-model-selection.png)
 
 **6e. Memory Menu** — Live memory status and requirements for the selected model.
 
-![Memory Menu](screenshots/6e-memory-menu.png)
+![Clinora memory menu](screenshots/6e-memory-menu.png)
 
 ### Chat, Camera & Attachments
 
 **7a. Camera Capture** — Capture photos from the device camera and send them for analysis.
 
-![Camera](screenshots/7a-camera.png)
+![Clinora camera capture](screenshots/7a-camera.png)
 
 **7b. Attachments** — Attach PDF, DOCX, CSV, TXT, and common image formats using the “+” button.
 
-![Attachments](screenshots/7b-attachments.png)
+![Clinora file attachments](screenshots/7b-attachments.png)
 
 ### Answers & Reports
 
 **8. Plain Text Answer** — Direct answer when only text or non-radiology documents are provided.
 
-![Plain Answer](screenshots/8-plain-answer.png)
+![Clinora plain text answer](screenshots/8-plain-answer.png)
 
 **8b. Structured Report Cards** — Full medical report (Findings, Impression, Recommendations) when radiology images are present.
 
-![Report Cards](screenshots/8b-answer-cards.png)
+![Clinora structured medical report](screenshots/8b-answer-cards.png)
 
 **9. Report Export Dialog** — Download the complete report as a professional PDF.
 
-![Report Dialog](screenshots/9-report-dialog.png)
+![Clinora PDF report export](screenshots/9-report-dialog.png)
 
 ### About & Updates
 
 **10. About Screen** — Application information, version, and license details.
 
-![About](screenshots/10-about.png)
+![Clinora about screen](screenshots/10-about.png)
 
 **10b. Update Notice** — Automatic check for new versions via GitHub Releases.
 
-![Update Notice](screenshots/10b-update-notice.png)
+![Clinora update notice](screenshots/10b-update-notice.png)
 
 ---
 
@@ -251,12 +252,16 @@ models/
 
 ## System Requirements (Installed RAM)
 
+Aligned with the **v1.0.0** release notes:
+
 | Model              | 8-bit     | 16-bit    |
 |--------------------|-----------|-----------|
-| MedGemma 4B        | 12 GB     | 24 GB     |
+| MedGemma 4B        | 12 GB     | 16 GB     |
 | MedGemma 27B       | 64 GB     | 96 GB     |
 
 ### Dual Model Free RAM Requirements
+
+Shown only when one model is already loaded and the user tries to load the second:
 
 | Already Loaded | Trying to Load       | Free RAM Required |
 |----------------|----------------------|-------------------|
