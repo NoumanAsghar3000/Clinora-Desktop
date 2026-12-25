@@ -1,16 +1,28 @@
-# Clinora
+# Clinora Desktop – Offline MedGemma Medical AI for Windows & Linux
 
-**Fully offline medical AI desktop application** powered by MedGemma 4B & 27B multimodal models.
+Clinora Desktop is a fully offline, multimodal medical AI desktop application powered by Google's MedGemma 4B and 27B models.
 
-Clinora runs completely offline after installation. You download the model files yourself and point the app at the folder. The app never downloads anything.
+It allows users to analyze medical images, X-rays, PDFs, and documents locally on their computers without cloud-based AI inference or sending patient data to external AI services.
 
-- **Windows**: Professional signed installers (slim + WebView2-bundled)
-- **Linux**: AppImage, .deb, and .rpm packages
-- Built with Tauri 2 (Rust) + TypeScript + llama.cpp
+![Clinora welcome screen](screenshots/6-welcome.png)
 
----
+## Key Features
 
-## 1. Download App (Windows & Linux)
+- Fully offline medical AI inference
+- MedGemma 4B and 27B multimodal models (Gemma 3 architecture)
+- Medical image and X-ray analysis
+- PDF and document analysis
+- Local AI chat with file attachments and camera capture
+- Structured medical report generation (Findings, Impression, Recommendations)
+- PDF report export with images
+- CPU and GPU inference support
+- Dual model loading with free-RAM safety checks
+- Support for self-trained / fine-tuned MedGemma models
+- Professional signed installers for Windows and Linux
+
+## Download Clinora Desktop
+
+Download the latest version from the [Releases](https://github.com/NoumanAsghar3000/Clinora-Desktop/releases) page.
 
 | Platform | File | Description | Download |
 |----------|------|-------------|---------|
@@ -22,9 +34,17 @@ Clinora runs completely offline after installation. You download the model files
 
 > **Tip:** Prefer the **with-WebView2** Windows installer on clean Windows 10 / LTSC machines.
 
+## Technology
+
+Tauri 2, Rust, TypeScript, llama.cpp, and MedGemma.
+
+## Important Medical Disclaimer
+
+Clinora is an AI research and support tool. Its outputs may be inaccurate and must not replace professional medical judgment or clinical validation.
+
 ---
 
-## 2. Download Model Files (Required)
+## Download Model Files (Required)
 
 You must download **both** the model brain (`.gguf`) **and** the matching vision projector (`mmproj`) file.  
 Keep both files in the **same folder**.
@@ -57,13 +77,10 @@ Keep both files in the **same folder**.
 
 > **Note about 429 Rate Limit Error**  
 > If you see a **429 – Rate limit** page on Hugging Face, it is temporary.  
-> Solutions:
-> - Log in to your Hugging Face account first
-> - Wait a few minutes and try again
-> - Or use the command line (more reliable):
->   ```bash
->   huggingface-cli download kelkalot/medgemma-4b-it-GGUF --include "medgemma-4b-it-Q8_0.gguf" "mmproj-medgemma-4b-it-Q8_0.gguf" --local-dir ./4b
->   ```
+> Solutions: log in to Hugging Face, wait a few minutes, or use:
+> ```bash
+> huggingface-cli download kelkalot/medgemma-4b-it-GGUF --include "medgemma-4b-it-Q8_0.gguf" "mmproj-medgemma-4b-it-Q8_0.gguf" --local-dir ./4b
+> ```
 
 ### Alternative Repositories
 
@@ -73,81 +90,120 @@ Keep both files in the **same folder**.
 | mradermacher 4B | [mradermacher/medgemma-4b-it-GGUF](https://huggingface.co/mradermacher/medgemma-4b-it-GGUF) |
 | Unsloth 27B | [unsloth/medgemma-27b-it-GGUF](https://huggingface.co/unsloth/medgemma-27b-it-GGUF) |
 
----
-
-### **Self-Trained / Fine-Tuned Models Also Supported**
+### Self-Trained / Fine-Tuned Models Also Supported
 
 **Clinora fully supports self-trained and fine-tuned MedGemma models** (both **4B** and **27B** multimodal) based on the **Gemma 3 architecture**.
 
-- You can train or fine-tune MedGemma 4B / 27B on your own dataset (e.g. mammography, X-ray, CT, pathology) on Google Colab, Kaggle, or any GPU cloud.
-- Convert the trained model to **GGUF** format (8-bit or 16-bit quantization).
+- Train or fine-tune MedGemma 4B / 27B on your own dataset (mammography, X-ray, CT, pathology) on Google Colab, Kaggle, or any GPU cloud.
+- Convert the trained model to **GGUF** format (8-bit or 16-bit).
 - Place the `.gguf` model brain **and** the matching `mmproj` vision file in the same folder.
-- Connect that folder in the app — Clinora detects the model from the **GGUF header**, not from fixed file sizes or names.
+- Clinora detects the model from the **GGUF header**, not from fixed file sizes or names.
 - File size may differ from public models — this is expected and fully supported.
 - **Only MedGemma 4B / 27B multimodal models** are accepted. Any other model family is rejected with a clear red warning.
 
-This makes Clinora ideal for hospitals, research labs, and students who want to run their own specialized medical models completely offline.
-
 ---
 
-## 3. App Screenshots
-
-Below are real screenshots from the Clinora application, shown in the natural order of the user journey — from installation wizard to final report export.
+## App Screenshots
 
 ### Installer Wizard
 
-| Step | Description | Preview |
-| :--- | :--- | :--- |
-| **1. Destination** | Choose the installation directory (default is Program Files). | <img src="screenshots/1-destination.png" alt="Destination" width="750" /> |
-| **2. Processor – CPU** | Select CPU as the compute device for model inference. | <img src="screenshots/2-processor-cpu.png" alt="CPU Selection" width="750" /> |
-| **2b. No CPU Available** | Red warning when CPU is not available on the current system. Next button stays disabled. | <img src="screenshots/2b-no-cpu.png" alt="No CPU Warning" width="750" /> |
-| **3. Processor – GPU** | Select GPU when available for faster inference. | <img src="screenshots/3-processor-gpu.png" alt="GPU Selection" width="750" /> |
-| **4. Model Page** | Select the folder containing MedGemma model files during installation. | <img src="screenshots/4-model-page.png" alt="Model Page" width="750" /> |
+**1. Destination** — Choose the installation directory.
+
+![Destination](screenshots/1-destination.png)
+
+**2. Processor – CPU** — Select CPU as the compute device.
+
+![CPU Selection](screenshots/2-processor-cpu.png)
+
+**2b. No CPU Available** — Red warning when CPU is not available. Next button stays disabled.
+
+![No CPU Warning](screenshots/2b-no-cpu.png)
+
+**3. Processor – GPU** — Select GPU when available for faster inference.
+
+![GPU Selection](screenshots/3-processor-gpu.png)
+
+**4. Model Page** — Select the folder containing MedGemma model files during installation.
+
+![Model Page](screenshots/4-model-page.png)
 
 ### Runtime Warnings & Safety
 
-| Step | Description | Preview |
-| :--- | :--- | :--- |
-| **5. Red Memory Warning** | Clear red warning when free RAM is insufficient for the selected model and quantization. | <img src="screenshots/5-red-warning.png" alt="Red Warning" width="750" /> |
-| **5b. Forced Banner** | Persistent safety banner shown when hardware limits are exceeded. | <img src="screenshots/5b-forced-banner.png" alt="Forced Banner" width="750" /> |
-| **5c. Re-link Dialog** | When the model folder is moved or deleted, Clinora shows a clear dialog to reconnect it. | <img src="screenshots/5c-relink-dialog.png" alt="Relink Dialog" width="750" /> |
-| **5d. MedGemma Only** | App strictly accepts only MedGemma models and rejects any other model family. | <img src="screenshots/5d-only-medgemma.png" alt="MedGemma Only" width="750" /> |
+**5. Red Memory Warning** — Clear red warning when free RAM is insufficient.
+
+![Red Warning](screenshots/5-red-warning.png)
+
+**5b. Forced Banner** — Persistent safety banner when hardware limits are exceeded.
+
+![Forced Banner](screenshots/5b-forced-banner.png)
+
+**5c. Re-link Dialog** — When the model folder is moved or deleted, reconnect it from this dialog.
+
+![Relink Dialog](screenshots/5c-relink-dialog.png)
+
+**5d. MedGemma Only** — App strictly accepts only MedGemma models and rejects others.
+
+![MedGemma Only](screenshots/5d-only-medgemma.png)
 
 ### Main Application
 
-| Step | Description | Preview |
-| :--- | :--- | :--- |
-| **6. Welcome Screen** | Clean welcome screen shown after successful model connection. | <img src="screenshots/6-welcome.png" alt="Welcome" width="750" /> |
-| **6b. Theme Settings** | Light and dark theme support for comfortable viewing. | <img src="screenshots/6b-theme.png" alt="Theme" width="750" /> |
-| **6c. Model Menu** | Choose model size (4B / 27B), quantization (8-bit / 16-bit), and CPU or GPU. | <img src="screenshots/6c-model-menu.png" alt="Model Menu" width="750" /> |
-| **6d. Model Selection** | Model Selection option appears only when both 4B and 27B models are available. | <img src="screenshots/6d-model-selection.png" alt="Model Selection" width="750" /> |
-| **6e. Memory Menu** | Live memory status and requirements for the currently selected model. | <img src="screenshots/6e-memory-menu.png" alt="Memory Menu" width="750" /> |
+**6. Welcome Screen** — Shown after successful model connection.
+
+![Welcome](screenshots/6-welcome.png)
+
+**6b. Theme Settings** — Light and dark theme support.
+
+![Theme](screenshots/6b-theme.png)
+
+**6c. Model Menu** — Choose model size (4B / 27B), quantization (8-bit / 16-bit), and CPU or GPU.
+
+![Model Menu](screenshots/6c-model-menu.png)
+
+**6d. Model Selection** — Appears only when both 4B and 27B models are available.
+
+![Model Selection](screenshots/6d-model-selection.png)
+
+**6e. Memory Menu** — Live memory status and requirements for the selected model.
+
+![Memory Menu](screenshots/6e-memory-menu.png)
 
 ### Chat, Camera & Attachments
 
-| Step | Description | Preview |
-| :--- | :--- | :--- |
-| **7a. Camera Capture** | Capture photos directly from the device camera and send them for analysis. | <img src="screenshots/7a-camera.png" alt="Camera" width="750" /> |
-| **7b. Attachments** | Attach PDF, DOCX, CSV, TXT, and common image formats using the “+” button. | <img src="screenshots/7b-attachments.png" alt="Attachments" width="750" /> |
+**7a. Camera Capture** — Capture photos from the device camera and send them for analysis.
+
+![Camera](screenshots/7a-camera.png)
+
+**7b. Attachments** — Attach PDF, DOCX, CSV, TXT, and common image formats using the “+” button.
+
+![Attachments](screenshots/7b-attachments.png)
 
 ### Answers & Reports
 
-| Step | Description | Preview |
-| :--- | :--- | :--- |
-| **8. Plain Text Answer** | Normal direct answer when only text or non-radiology documents are provided. | <img src="screenshots/8-plain-answer.png" alt="Plain Answer" width="750" /> |
-| **8b. Structured Report Cards** | Full medical report format (Findings, Impression, Recommendations) when radiology images are present. | <img src="screenshots/8b-answer-cards.png" alt="Report Cards" width="750" /> |
-| **9. Report Export Dialog** | Download the complete report as a professional PDF including the original question and images. | <img src="screenshots/9-report-dialog.png" alt="Report Dialog" width="750" /> |
+**8. Plain Text Answer** — Direct answer when only text or non-radiology documents are provided.
+
+![Plain Answer](screenshots/8-plain-answer.png)
+
+**8b. Structured Report Cards** — Full medical report (Findings, Impression, Recommendations) when radiology images are present.
+
+![Report Cards](screenshots/8b-answer-cards.png)
+
+**9. Report Export Dialog** — Download the complete report as a professional PDF.
+
+![Report Dialog](screenshots/9-report-dialog.png)
 
 ### About & Updates
 
-| Step | Description | Preview |
-| :--- | :--- | :--- |
-| **10. About Screen** | Application information, version, and license details. | <img src="screenshots/10-about.png" alt="About" width="750" /> |
-| **10b. Update Notice** | Automatic check for new versions via GitHub Releases. | <img src="screenshots/10b-update-notice.png" alt="Update Notice" width="750" /> |
+**10. About Screen** — Application information, version, and license details.
+
+![About](screenshots/10-about.png)
+
+**10b. Update Notice** — Automatic check for new versions via GitHub Releases.
+
+![Update Notice](screenshots/10b-update-notice.png)
 
 ---
 
-## 4. Recommended Folder Structure
+## Recommended Folder Structure
 
 ```
 models/
@@ -163,7 +219,7 @@ models/
 
 ---
 
-## 5. Installation Steps
+## Installation Steps
 
 ### Windows
 1. Download the installer from the table above (prefer **with-WebView2**).
@@ -180,7 +236,7 @@ models/
 
 ---
 
-## 6. First Launch
+## First Launch
 
 1. Open Clinora.
 2. If the model folder is missing or moved, the app shows:  
@@ -193,22 +249,7 @@ models/
 
 ---
 
-## Features
-
-- Fully offline medical chat and report generation
-- Supports **MedGemma 4B** and **MedGemma 27B** multimodal models (Gemma 3 architecture)
-- Supports **8-bit** and **16-bit** quantization independently
-- **Self-trained / fine-tuned MedGemma models fully supported**
-- Dual model loading (4B + 27B) with free-RAM safety checks
-- Chat interface with “+” attachment button + Camera
-- Accepts PDF (any source), DOCX, CSV, TXT, and common image formats
-- Structured medical report (Findings / Impression / Recommendations) when radiology images are present
-- Downloadable PDF report
-- Model folder re-link if moved/deleted
-- Hardware detection with clear red warnings
-- Secure local model serving
-
-### System Requirements (Installed RAM)
+## System Requirements (Installed RAM)
 
 | Model              | 8-bit     | 16-bit    |
 |--------------------|-----------|-----------|
