@@ -29,8 +29,8 @@ Download the latest version from the [Releases](https://github.com/NoumanAsghar3
 | **Windows** | `Clinora-v1.0.0-Windows-x64.exe` | Slim installer (requires WebView2 already installed) | [Download](https://github.com/NoumanAsghar3000/Clinora-Desktop/releases/download/v1.0.0/Clinora-v1.0.0-Windows-x64.exe) |
 | **Windows** | `Clinora-v1.0.0-Windows-x64-with-WebView2.exe` | **Recommended** – includes WebView2 runtime | [Download](https://github.com/NoumanAsghar3000/Clinora-Desktop/releases/download/v1.0.0/Clinora-v1.0.0-Windows-x64-with-WebView2.exe) |
 | **Linux** | `Clinora_1.0.0_amd64.AppImage` | Universal AppImage (most distributions) | [Download](https://github.com/NoumanAsghar3000/Clinora-Desktop/releases/download/v1.0.0/Clinora_1.0.0_amd64.AppImage) |
-| **Linux** | `Clinora_1.1.0_amd64.deb` | For Ubuntu / Debian / Linux Mint / Pop!_OS | [Download](https://github.com/NoumanAsghar3000/Clinora-Desktop/releases/download/v1.0.0/Clinora_1.1.0_amd64.deb) |
-| **Linux** | `Clinora-1.1.0-1.x86_64.rpm` | For Fedora / RHEL / CentOS / AlmaLinux / Rocky | [Download](https://github.com/NoumanAsghar3000/Clinora-Desktop/releases/download/v1.0.0/Clinora-1.1.0-1.x86_64.rpm) |
+| **Linux** | `Clinora_1.0.0_amd64.deb` | For Ubuntu / Debian / Linux Mint / Pop!_OS | [Download](https://github.com/NoumanAsghar3000/Clinora-Desktop/releases/download/v1.0.0/Clinora_1.1.0_amd64.deb) |
+| **Linux** | `Clinora-1.0.0_x64.rpm` | For Fedora / RHEL / CentOS / AlmaLinux / Rocky | [Download](https://github.com/NoumanAsghar3000/Clinora-Desktop/releases/download/v1.0.0/Clinora-1.1.0-1.x86_64.rpm) |
 
 > **Tip:** Prefer the **with-WebView2** Windows installer on clean Windows 10 / LTSC machines.  
 > **Note:** All packages above belong to the **v1.0.0** release. Linux `.deb` / `.rpm` filenames include `1.1.0` from the internal package revision used at build time; the published release tag is **v1.0.0**.
