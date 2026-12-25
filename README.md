@@ -92,27 +92,58 @@ This makes Clinora ideal for hospitals, research labs, and students who want to 
 
 ## 3. App Screenshots
 
-Below are real screenshots from the running Clinora application.  
-They show the complete user flow — from model connection to structured medical reports.
+Below are real screenshots from the Clinora application, shown in the natural order of the user journey — from installation wizard to final report export.
+
+### Installer Wizard
 
 | Step | Description | Preview |
 | :--- | :--- | :--- |
-| **1. Model Folder Re-link** | When the model folder is moved or deleted, Clinora shows a clear dialog so you can reconnect it. | <img src="screenshots/01-relink-dialog.png" alt="Relink Dialog" width="750" /> |
-| **2. Model Menu** | Choose model size (4B / 27B), quantization (8-bit / 16-bit), and CPU or GPU. | <img src="screenshots/02-model-menu.png" alt="Model Menu" width="750" /> |
-| **2a. Model Selection** | Model Selection option appears only when both 4B and 27B models are available. | <img src="screenshots/02a-model-selection.png" alt="Model Selection" width="750" /> |
-| **2b. About Screen** | Application information and version details. | <img src="screenshots/02b-about.png" alt="About Screen" width="750" /> |
-| **2c. Model Selection Control** | Easy control to switch between loaded models. | <img src="screenshots/02c-msel-control.png" alt="Model Selection Control" width="750" /> |
-| **2d. MedGemma Only Mode** | App strictly accepts only MedGemma models and rejects others. | <img src="screenshots/02d-only-medgemma.png" alt="MedGemma Only" width="750" /> |
-| **3. Memory Menu** | Shows current memory status and requirements. | <img src="screenshots/03-memory-menu.png" alt="Memory Menu" width="750" /> |
-| **3b. Low Memory Warning** | Clear red warning when free RAM is not enough for the selected model. | <img src="screenshots/03b-red-warning.png" alt="Red Warning" width="750" /> |
-| **3c. Hardware Notice** | Warning when CPU or GPU is not available on the current system. | <img src="screenshots/03c-no-cpu.png" alt="No CPU Warning" width="750" /> |
-| **4. Plain Text Answer** | Normal direct answer when only text or non-radiology documents are given. | <img src="screenshots/04-plain-answer.png" alt="Plain Answer" width="750" /> |
-| **4b. Radiology Chip** | Images are automatically detected as radiology or non-radiology. | <img src="screenshots/04b-radiology-chip.png" alt="Radiology Chip" width="750" /> |
-| **4c. Structured Report** | Full medical report format (Findings, Impression, etc.) when radiology images are present. | <img src="screenshots/04c-report-cards.png" alt="Report Cards" width="750" /> |
-| **5. Report Export** | Download the complete report as a professional PDF. | <img src="screenshots/05-report-dialog.png" alt="Report Dialog" width="750" /> |
-| **6. Camera Capture** | Capture photos directly from the device camera and send them for analysis. | <img src="screenshots/06-camera.png" alt="Camera Capture" width="750" /> |
-| **7. Update Notice** | Automatic check for new versions via GitHub Releases. | <img src="screenshots/07-update-notice.png" alt="Update Notice" width="750" /> |
-| **8. Theme Settings** | Light and dark theme support. | <img src="screenshots/08-theme.png" alt="Theme Settings" width="750" /> |
+| **1. Destination** | Choose the installation directory (default is Program Files). | <img src="screenshots/1-destination.png" alt="Destination" width="750" /> |
+| **2. Processor – CPU** | Select CPU as the compute device for model inference. | <img src="screenshots/2-processor-cpu.png" alt="CPU Selection" width="750" /> |
+| **2b. No CPU Available** | Red warning when CPU is not available on the current system. Next button stays disabled. | <img src="screenshots/2b-no-cpu.png" alt="No CPU Warning" width="750" /> |
+| **3. Processor – GPU** | Select GPU when available for faster inference. | <img src="screenshots/3-processor-gpu.png" alt="GPU Selection" width="750" /> |
+| **4. Model Page** | Select the folder containing MedGemma model files during installation. | <img src="screenshots/4-model-page.png" alt="Model Page" width="750" /> |
+
+### Runtime Warnings & Safety
+
+| Step | Description | Preview |
+| :--- | :--- | :--- |
+| **5. Red Memory Warning** | Clear red warning when free RAM is insufficient for the selected model and quantization. | <img src="screenshots/5-red-warning.png" alt="Red Warning" width="750" /> |
+| **5b. Forced Banner** | Persistent safety banner shown when hardware limits are exceeded. | <img src="screenshots/5b-forced-banner.png" alt="Forced Banner" width="750" /> |
+| **5c. Re-link Dialog** | When the model folder is moved or deleted, Clinora shows a clear dialog to reconnect it. | <img src="screenshots/5c-relink-dialog.png" alt="Relink Dialog" width="750" /> |
+| **5d. MedGemma Only** | App strictly accepts only MedGemma models and rejects any other model family. | <img src="screenshots/5d-only-medgemma.png" alt="MedGemma Only" width="750" /> |
+
+### Main Application
+
+| Step | Description | Preview |
+| :--- | :--- | :--- |
+| **6. Welcome Screen** | Clean welcome screen shown after successful model connection. | <img src="screenshots/6-welcome.png" alt="Welcome" width="750" /> |
+| **6b. Theme Settings** | Light and dark theme support for comfortable viewing. | <img src="screenshots/6b-theme.png" alt="Theme" width="750" /> |
+| **6c. Model Menu** | Choose model size (4B / 27B), quantization (8-bit / 16-bit), and CPU or GPU. | <img src="screenshots/6c-model-menu.png" alt="Model Menu" width="750" /> |
+| **6d. Model Selection** | Model Selection option appears only when both 4B and 27B models are available. | <img src="screenshots/6d-model-selection.png" alt="Model Selection" width="750" /> |
+| **6e. Memory Menu** | Live memory status and requirements for the currently selected model. | <img src="screenshots/6e-memory-menu.png" alt="Memory Menu" width="750" /> |
+
+### Chat, Camera & Attachments
+
+| Step | Description | Preview |
+| :--- | :--- | :--- |
+| **7a. Camera Capture** | Capture photos directly from the device camera and send them for analysis. | <img src="screenshots/7a-camera.png" alt="Camera" width="750" /> |
+| **7b. Attachments** | Attach PDF, DOCX, CSV, TXT, and common image formats using the “+” button. | <img src="screenshots/7b-attachments.png" alt="Attachments" width="750" /> |
+
+### Answers & Reports
+
+| Step | Description | Preview |
+| :--- | :--- | :--- |
+| **8. Plain Text Answer** | Normal direct answer when only text or non-radiology documents are provided. | <img src="screenshots/8-plain-answer.png" alt="Plain Answer" width="750" /> |
+| **8b. Structured Report Cards** | Full medical report format (Findings, Impression, Recommendations) when radiology images are present. | <img src="screenshots/8b-answer-cards.png" alt="Report Cards" width="750" /> |
+| **9. Report Export Dialog** | Download the complete report as a professional PDF including the original question and images. | <img src="screenshots/9-report-dialog.png" alt="Report Dialog" width="750" /> |
+
+### About & Updates
+
+| Step | Description | Preview |
+| :--- | :--- | :--- |
+| **10. About Screen** | Application information, version, and license details. | <img src="screenshots/10-about.png" alt="About" width="750" /> |
+| **10b. Update Notice** | Automatic check for new versions via GitHub Releases. | <img src="screenshots/10b-update-notice.png" alt="Update Notice" width="750" /> |
 
 ---
 
