@@ -4,7 +4,7 @@ Clinora Desktop is a fully offline, multimodal medical AI desktop application po
 
 It allows users to analyze medical images, X-rays, PDFs, and documents locally on their computers without cloud-based AI inference or sending patient data to external AI services.
 
-![Clinora Clinical Assistant main window](screenshots/6-main-window.png)
+![Clinora Clinical Assistant main window](screenshots/05-main-window.png)
 
 ## Key Features
 
@@ -29,8 +29,8 @@ Download the latest version from the [Releases](https://github.com/NoumanAsghar3
 | **Windows** | `Clinora-v1.0.0-Windows-x64.exe` | Slim installer (requires WebView2 already installed) | [Download](https://github.com/NoumanAsghar3000/Clinora-Desktop/releases/download/v1.0.0/Clinora-v1.0.0-Windows-x64.exe) |
 | **Windows** | `Clinora-v1.0.0-Windows-x64-with-WebView2.exe` | **Recommended** – includes WebView2 runtime | [Download](https://github.com/NoumanAsghar3000/Clinora-Desktop/releases/download/v1.0.0/Clinora-v1.0.0-Windows-x64-with-WebView2.exe) |
 | **Linux** | `Clinora_1.0.0_amd64.AppImage` | Universal AppImage (most distributions) | [Download](https://github.com/NoumanAsghar3000/Clinora-Desktop/releases/download/v1.0.0/Clinora_1.0.0_amd64.AppImage) |
-| **Linux** | `Clinora_1.1.0_amd64.deb` | For Ubuntu / Debian / Linux Mint / Pop!_OS | [Download](https://github.com/NoumanAsghar3000/Clinora-Desktop/releases/download/v1.0.0/Clinora_1.1.0_amd64.deb) |
-| **Linux** | `Clinora-1.1.0-1.x86_64.rpm` | For Fedora / RHEL / CentOS / AlmaLinux / Rocky | [Download](https://github.com/NoumanAsghar3000/Clinora-Desktop/releases/download/v1.0.0/Clinora-1.1.0-1.x86_64.rpm) |
+| **Linux** | `Clinora_1.0.0_amd64.deb` | For Ubuntu / Debian / Linux Mint / Pop!_OS | [Download](https://github.com/NoumanAsghar3000/Clinora-Desktop/releases/download/v1.0.0/Clinora_1.1.0_amd64.deb) |
+| **Linux** | `Clinora-1.0.0_x64.rpm` | For Fedora / RHEL / CentOS / AlmaLinux / Rocky | [Download](https://github.com/NoumanAsghar3000/Clinora-Desktop/releases/download/v1.0.0/Clinora-1.1.0-1.x86_64.rpm) |
 
 > **Tip:** Prefer the **with-WebView2** Windows installer on clean Windows 10 / LTSC machines.  
 > **Note:** All packages above belong to the **v1.0.0** release. Linux `.deb` / `.rpm` filenames include `1.1.0` from the internal package revision used at build time; the published release tag is **v1.0.0**.
@@ -42,6 +42,28 @@ Tauri 2, Rust, TypeScript, llama.cpp, and MedGemma.
 ## Important Medical Disclaimer
 
 Clinora is an AI research and support tool. Its outputs may be inaccurate and must not replace professional medical judgment or clinical validation.
+
+---
+
+## Windows Prerequisite – Microsoft Visual C++ Redistributable (x64)
+
+**Clinora requires the Microsoft Visual C++ Redistributable (x64)** on Windows.
+
+If your system does not have it installed, the installer or `mg-probe.exe` may show this error:
+
+> **mg-probe.exe – System Error**  
+> The code execution cannot proceed because **VCRUNTIME140.dll** was not found. Reinstalling the program may fix this problem.
+
+![VCRUNTIME140.dll missing – install Visual C++ Redistributable](screenshots/03d-vcredist-missing.png)
+
+### How to fix
+
+1. Download the official package (one-click):  
+   **[Download Microsoft Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe)**
+2. Run `vc_redist.x64.exe` and complete the installation.
+3. Restart the Clinora installer (or open the app again).
+
+Install this **before** running Clinora if you are on a clean Windows 10 / 11 / LTSC machine.
 
 ---
 
@@ -106,101 +128,81 @@ Keep both files in the **same folder**.
 
 ## App Screenshots
 
-### Installer Wizard
+### Main Window
 
-**1. Destination** — Choose the installation directory.
+![Clinora Clinical Assistant main window](screenshots/05-main-window.png)
 
-![Clinora installer destination](screenshots/1-destination.png)
+### Model & Settings
 
-**2. Processor – CPU** — Select CPU as the compute device.
+**Model menu** — Choose model size (4B / 27B), quantization (8-bit / 16-bit), and CPU or GPU.
 
-![Clinora CPU selection](screenshots/2-processor-cpu.png)
+![Clinora model menu](screenshots/02-model-menu.png)
 
-**2b. No CPU Available** — Red warning when CPU is not available. Next button stays disabled.
+**Model selection** — Appears when both 4B and 27B models are available.
 
-![Clinora no CPU warning](screenshots/2b-no-cpu.png)
+![Clinora model selection](screenshots/02a-model-selection.png)
 
-**3. Processor – GPU** — Select GPU when available for faster inference.
+**Memory menu** — Live memory status and requirements.
 
-![Clinora GPU selection](screenshots/3-processor-gpu.png)
+![Clinora memory menu](screenshots/03-memory-menu.png)
 
-**4. Model Page** — Select the folder containing MedGemma model files during installation.
+**Theme settings** — Light and dark theme support.
 
-![Clinora model folder selection](screenshots/4-model-page.png)
+![Clinora theme settings](screenshots/08-theme.png)
 
-### Runtime Warnings & Safety
+### Safety & Warnings
 
-**5. Red Memory Warning** — Clear red warning when free RAM is insufficient.
+**Re-link dialog** — When the model folder is moved or deleted, reconnect it here.
 
-![Clinora low memory warning](screenshots/5-red-warning.png)
+![Clinora re-link dialog](screenshots/01-relink-dialog.png)
 
-**5b. Forced Banner** — Persistent safety banner when hardware limits are exceeded.
+**Low memory warning** — Red warning when free RAM is insufficient.
 
-![Clinora forced safety banner](screenshots/5b-forced-banner.png)
+![Clinora low memory warning](screenshots/03b-red-warning.png)
 
-**5c. Re-link Dialog** — When the model folder is moved or deleted, reconnect it from this dialog.
+**CPU / hardware notice** — Warning when the selected device is not available.
 
-![Clinora model re-link dialog](screenshots/5c-relink-dialog.png)
+![Clinora no CPU warning](screenshots/03c-no-cpu.png)
 
-**5d. MedGemma Only** — App strictly accepts only MedGemma models and rejects others.
+**MedGemma only** — App accepts only MedGemma models and rejects others.
 
-![Clinora MedGemma-only restriction](screenshots/5d-only-medgemma.png)
+![Clinora MedGemma-only mode](screenshots/02d-only-medgemma.png)
 
-### Main Application
+**VCRUNTIME140.dll missing** — Install Microsoft Visual C++ Redistributable (x64) if this dialog appears.
 
-**6. Main Window** — Shown after successful model connection.
+![VCRUNTIME140.dll missing](screenshots/03d-vcredist-missing.png)
 
-![Clinora Clinical Assistant main window](screenshots/6-main-window.png)
+### Chat, Camera & Reports
 
-**6b. Theme Settings** — Light and dark theme support.
+**Plain text answer** — Direct answer when only text or non-radiology documents are provided.
 
-![Clinora theme settings](screenshots/6b-theme.png)
+![Clinora plain text answer](screenshots/04-plain-answer.png)
 
-**6c. Model Menu** — Choose model size (4B / 27B), quantization (8-bit / 16-bit), and CPU or GPU.
+**Radiology chip** — Images are tagged as radiology or non-radiology.
 
-![Clinora model menu](screenshots/6c-model-menu.png)
+![Clinora radiology chip](screenshots/04b-radiology-chip.png)
 
-**6d. Model Selection** — Appears only when both 4B and 27B models are available.
+**Structured report cards** — Findings, Impression, Recommendations when radiology images are present.
 
-![Clinora model selection](screenshots/6d-model-selection.png)
+![Clinora structured report](screenshots/04c-report-cards.png)
 
-**6e. Memory Menu** — Live memory status and requirements for the selected model.
+**Report export** — Download the complete report as a professional PDF.
 
-![Clinora memory menu](screenshots/6e-memory-menu.png)
+![Clinora report export](screenshots/05a-report-dialog.png)
 
-### Chat, Camera & Attachments
+**Camera capture** — Capture photos and send them for analysis.
 
-**7a. Camera Capture** — Capture photos from the device camera and send them for analysis.
-
-![Clinora camera capture](screenshots/7a-camera.png)
-
-**7b. Attachments** — Attach PDF, DOCX, CSV, TXT, and common image formats using the “+” button.
-
-![Clinora file attachments](screenshots/7b-attachments.png)
-
-### Answers & Reports
-
-**8. Plain Text Answer** — Direct answer when only text or non-radiology documents are provided.
-
-![Clinora plain text answer](screenshots/8-plain-answer.png)
-
-**8b. Structured Report Cards** — Full medical report (Findings, Impression, Recommendations) when radiology images are present.
-
-![Clinora structured medical report](screenshots/8b-answer-cards.png)
-
-**9. Report Export Dialog** — Download the complete report as a professional PDF.
-
-![Clinora PDF report export](screenshots/9-report-dialog.png)
+![Clinora camera](screenshots/06-camera.png)
 
 ### About & Updates
 
-**10. About Screen** — Application information, version, and license details.
+**About screen** — Application information, version, and license.
 
-![Clinora about screen](screenshots/10-about.png)
+![Clinora about](screenshots/02b-about.png)
 
-**10b. Update Notice** — Automatic check for new versions via GitHub Releases.
+**Update notice** — Automatic check for new versions via GitHub Releases.
 
-![Clinora update notice](screenshots/10b-update-notice.png)
+![Clinora update notice](screenshots/07-update-notice.png)
 
 ---
 
@@ -223,12 +225,16 @@ models/
 ## Installation Steps
 
 ### Windows
-1. Download the installer from the table above (prefer **with-WebView2**).
-2. Run the installer.
-3. Choose install location (default: `C:\Program Files\Clinora`).
-4. Select CPU or GPU.
-5. Select the folder that contains your model files.
-6. Finish and launch Clinora.
+1. **Install Microsoft Visual C++ Redistributable (x64)** if not already installed:  
+   [Download vc_redist.x64.exe](https://aka.ms/vs/17/release/vc_redist.x64.exe)
+2. Download the Clinora installer (prefer **with-WebView2**).
+3. Run the installer.
+4. Choose install location (default: `C:\Program Files\Clinora`).
+5. Select CPU or GPU.
+6. Select the folder that contains your model files.
+7. Finish and launch Clinora.
+
+If you see **VCRUNTIME140.dll was not found**, install the redistributable from the link above, then run the installer again.
 
 ### Linux
 1. Download AppImage / `.deb` / `.rpm` from the table above.
