@@ -148,10 +148,6 @@ Keep both files in the **same folder**.
 
 ![Clinora MedGemma-only mode](screenshots/02d-only-medgemma.png)
 
-**VCRUNTIME140.dll missing** — Install Microsoft Visual C++ Redistributable (x64) if this dialog appears.
-
-![VCRUNTIME140.dll missing](screenshots/03d-vcredist-missing.png)
-
 ### Chat, Camera & Reports
 
 **Plain text answer** — Direct answer when only text or non-radiology documents are provided.
@@ -204,7 +200,7 @@ models/
 
 ## Installation Steps
 
-## Windows Prerequisite – Microsoft Visual C++ Redistributable (x64)
+### Windows Prerequisite – Microsoft Visual C++ Redistributable (x64)
 
 **Clinora requires the Microsoft Visual C++ Redistributable (x64)** on Windows.
 
