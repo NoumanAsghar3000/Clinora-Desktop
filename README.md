@@ -45,27 +45,7 @@ Clinora is an AI research and support tool. Its outputs may be inaccurate and mu
 
 ---
 
-## Windows Prerequisite – Microsoft Visual C++ Redistributable (x64)
 
-**Clinora requires the Microsoft Visual C++ Redistributable (x64)** on Windows.
-
-If your system does not have it installed, the installer or `mg-probe.exe` may show this error:
-
-> **mg-probe.exe – System Error**  
-> The code execution cannot proceed because **VCRUNTIME140.dll** was not found. Reinstalling the program may fix this problem.
-
-![VCRUNTIME140.dll missing – install Visual C++ Redistributable](screenshots/03d-vcredist-missing.png)
-
-### How to fix
-
-1. Download the official package (one-click):  
-   **[Download Microsoft Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe)**
-2. Run `vc_redist.x64.exe` and complete the installation.
-3. Restart the Clinora installer (or open the app again).
-
-Install this **before** running Clinora if you are on a clean Windows 10 / 11 / LTSC machine.
-
----
 
 ## Download Model Files (Required)
 
@@ -224,17 +204,33 @@ models/
 
 ## Installation Steps
 
-### Windows
-1. **Install Microsoft Visual C++ Redistributable (x64)** if not already installed:  
-   [Download vc_redist.x64.exe](https://aka.ms/vs/17/release/vc_redist.x64.exe)
-2. Download the Clinora installer (prefer **with-WebView2**).
-3. Run the installer.
-4. Choose install location (default: `C:\Program Files\Clinora`).
-5. Select CPU or GPU.
-6. Select the folder that contains your model files.
-7. Finish and launch Clinora.
+## Windows Prerequisite – Microsoft Visual C++ Redistributable (x64)
 
-If you see **VCRUNTIME140.dll was not found**, install the redistributable from the link above, then run the installer again.
+**Clinora requires the Microsoft Visual C++ Redistributable (x64)** on Windows.
+
+If your system does not have it installed, the installer or `mg-probe.exe` may show this error:
+
+> **mg-probe.exe – System Error**  
+> The code execution cannot proceed because **VCRUNTIME140.dll** was not found. Reinstalling the program may fix this problem.
+
+![VCRUNTIME140.dll missing – install Visual C++ Redistributable](screenshots/03d-vcredist-missing.png)
+
+### How to fix
+
+1. Download the official package (one-click):  
+   **[Download Microsoft Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe)**
+2. Run `vc_redist.x64.exe` and complete the installation.
+3. Restart the Clinora installer (or open the app again).
+
+Install **[Download Microsoft Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe)** **before** running Clinora if you are on a clean Windows 10 / 11 / LTSC machine.
+
+### Windows
+1. Download the Clinora installer (prefer **with-WebView2**).
+2. Run the installer.
+3. Choose install location (default: `C:\Program Files\Clinora`).
+4. Select CPU or GPU.
+5. Select the folder that contains your model files.
+6. Finish and launch Clinora.
 
 ### Linux
 1. Download AppImage / `.deb` / `.rpm` from the table above.
